@@ -1,0 +1,67 @@
+{
+  "video": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "container": "mp4",
+    "video_codec": "h264",
+    "pixel_format": "yuv420p",
+    "crf": 20,
+    "hw_quality": 21,
+    "preset": "veryfast",
+    "prefer_hardware_encoder": true,
+    "encoder_priority": [
+      "h264_nvenc",
+      "h264_qsv",
+      "h264_amf",
+      "libx264",
+      "libopenh264"
+    ],
+    "default_fit": "cover"
+  },
+  "frames": {
+    "interval_sec": 1.0,
+    "min_frames_per_clip": 2,
+    "max_frames_per_clip": 12,
+    "thumb_width": 360,
+    "contact_sheet_cols": 4,
+    "contact_sheet_max_tiles": 48
+  },
+  "subtitle": {
+    "language": "zh-CN",
+    "max_lines": 1,
+    "max_chars_per_line": 16,
+    "evidence_required": true,
+    "low_confidence_requires_confirmation": true,
+    "high_confidence_threshold": 0.85,
+    "medium_confidence_threshold": 0.60,
+    "style": {
+      "font_name": "Microsoft YaHei",
+      "font_size": 72,
+      "bold": true,
+      "primary_color": "&H00FFFFFF",
+      "outline_color": "&H00141414",
+      "back_color": "&H80000000",
+      "outline": 4,
+      "shadow": 2,
+      "alignment": 2,
+      "margin_l": 60,
+      "margin_r": 60,
+      "margin_v": 260
+    }
+  },
+  "audio": {
+    "default_mode": "task_defined",
+    "remove_audio_stream_when_muted": true
+  },
+  "quality": {
+    "require_full_decode": true,
+    "require_audio_stream_count_zero_when_muted": true,
+    "blackdetect_min_duration": 0.25,
+    "blackdetect_pix_th": 0.1,
+    "freezedetect_min_duration": 2.5,
+    "freezedetect_noise_db": -50,
+    "duration_tolerance_sec": 2.0,
+    "max_auto_repair_attempts": 3
+  }
+}

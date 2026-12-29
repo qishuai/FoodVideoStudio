@@ -1,0 +1,5 @@
+请先读取根目录 AGENTS.md、WORKFLOW.md、SUBTITLE_GUIDE.md 和 README.md。
+本次只处理 projects/2026-12-29_beibei_pumpkin_beef/ 这个项目。
+先检查 TASK.md 和 input/original/，按阶段门禁执行；不要混用其他项目素材，不要修改原始视频。
+字幕必须逐条记录 ASR/VISUAL/USER 依据；没有口播时不要声称进行了语音识别。无法确认的内容不要猜。
+最终必须通过 QC 才能交付 final.mp4 和其余规定文件。任何未完成或无法验证的项目都如实报告。

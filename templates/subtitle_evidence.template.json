@@ -1,0 +1,16 @@
+[
+  {
+    "text": "示例字幕（请替换）",
+    "start": 0.0,
+    "end": 2.5,
+    "evidence": [
+      {
+        "type": "VISUAL",
+        "source": "01_finished.mp4",
+        "time": "00:00:01.0"
+      }
+    ],
+    "confidence": 0.9,
+    "needs_user_confirmation": false
+  }
+]
