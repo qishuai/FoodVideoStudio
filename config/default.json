@@ -1,23 +1,40 @@
 {
+  "tools": {
+    "ffmpeg": "",
+    "ffprobe": ""
+  },
   "video": {
-    "width": 1080,
-    "height": 1920,
+    "width": 2160,
+    "height": 3840,
     "fps": 30,
-    "container": "mp4",
     "video_codec": "h264",
     "pixel_format": "yuv420p",
-    "crf": 20,
-    "hw_quality": 21,
-    "preset": "veryfast",
+    "crf": 18,
+    "hw_quality": 18,
+    "preset": "medium",
     "prefer_hardware_encoder": true,
     "encoder_priority": [
-      "h264_nvenc",
       "h264_qsv",
+      "h264_nvenc",
       "h264_amf",
       "libx264",
       "libopenh264"
     ],
     "default_fit": "cover"
+  },
+  "export": {
+    "master": {
+      "width": 2160,
+      "height": 3840,
+      "maxrate_mbps": 45,
+      "minrate_mbps": 24
+    },
+    "platform": {
+      "width": 1080,
+      "height": 1920,
+      "maxrate_mbps": 25,
+      "minrate_mbps": 12
+    }
   },
   "frames": {
     "interval_sec": 1.0,
@@ -28,16 +45,14 @@
     "contact_sheet_max_tiles": 48
   },
   "subtitle": {
-    "language": "zh-CN",
     "max_lines": 1,
     "max_chars_per_line": 16,
     "evidence_required": true,
-    "low_confidence_requires_confirmation": true,
     "high_confidence_threshold": 0.85,
-    "medium_confidence_threshold": 0.60,
+    "medium_confidence_threshold": 0.6,
     "style": {
       "font_name": "Microsoft YaHei",
-      "font_size": 72,
+      "font_size": 76,
       "bold": true,
       "primary_color": "&H00FFFFFF",
       "outline_color": "&H00141414",
@@ -47,21 +62,36 @@
       "alignment": 2,
       "margin_l": 60,
       "margin_r": 60,
-      "margin_v": 260
+      "margin_v": 240
     }
   },
   "audio": {
     "default_mode": "task_defined",
-    "remove_audio_stream_when_muted": true
+    "codec": "aac",
+    "bitrate": "192k",
+    "sample_rate": 48000,
+    "loudnorm": {
+      "enabled": true,
+      "integrated_lufs": -16,
+      "true_peak_db": -1.5,
+      "lra": 11
+    }
   },
   "quality": {
-    "require_full_decode": true,
-    "require_audio_stream_count_zero_when_muted": true,
     "blackdetect_min_duration": 0.25,
     "blackdetect_pix_th": 0.1,
     "freezedetect_min_duration": 2.5,
     "freezedetect_noise_db": -50,
+    "duration_min_sec": 25.0,
+    "duration_max_sec": 30.0,
     "duration_tolerance_sec": 2.0,
-    "max_auto_repair_attempts": 3
+    "min_bitrate_mbps": 8.0,
+    "target_bitrate_mbps": 15.0
+  },
+  "plan": {
+    "opening_sec": 3.0,
+    "closing_sec": 3.0,
+    "segment_sec": 2.0,
+    "speed": 1.0
   }
 }

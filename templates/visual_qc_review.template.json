@@ -1,0 +1,7 @@
+{
+  "status": "PASSED",
+  "candidate_sha256": "<QC 报告或 state 里 candidate 的 SHA-256，QC 失败信息里会给出>",
+  "reviewer": "<WorkBuddy / 家人姓名>",
+  "checked_at": "<ISO 时间>",
+  "notes": "已查看 work/qc_frames/ 联系表：开头成品、字幕可读且不遮挡食物、结尾特写、无黑屏/拉伸"
+}

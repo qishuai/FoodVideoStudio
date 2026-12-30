@@ -1,0 +1,6 @@
+[project]
+name = "foodvideostudio"
+version = "0.2.0"
+description = "Family food-video auto-editing workbench (WorkBuddy + FFmpeg pipeline)"
+requires-python = ">=3.10"
+dependencies = []

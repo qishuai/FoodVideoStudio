@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
-"""Small state tracker. It records status; it does NOT perform video editing or QC."""
+"""Record a stage status manually. Thin wrapper over fvs_common.update_state
+(single source of truth for state.json + stage_log.jsonl)."""
+from __future__ import annotations
+
+import argparse
+import sys
 from pathlib import Path
-import argparse, json
-from datetime import datetime, timezone
 
-STAGES = ["ENV", "MEDIA", "FRAMES", "ANALYSIS", "PLAN", "SUBTITLES", "RENDER", "QC", "DELIVER"]
-STATUSES = ["PENDING", "RUNNING", "PASSED", "FAILED", "BLOCKED", "NOT_VERIFIED"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fvs_common import STAGES, STATUSES, resolve_project, update_state  # noqa: E402
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("project", help="Path to a project folder")
-    p.add_argument("stage", choices=STAGES)
-    p.add_argument("status", choices=STATUSES)
-    p.add_argument("--note", default="")
-    a = p.parse_args()
-    project = Path(a.project).resolve()
-    work = project / "work"
-    logs = project / "logs"
-    work.mkdir(parents=True, exist_ok=True)
-    logs.mkdir(parents=True, exist_ok=True)
-    state_path = work / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
-        "project": project.name, "stages": {s: {"status": "PENDING"} for s in STAGES}
-    }
-    state["stages"][a.stage] = {"status": a.status, "note": a.note, "updated_at": datetime.now(timezone.utc).isoformat()}
-    state["updated_at"] = datetime.now(timezone.utc).isoformat()
-    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    with (logs / "stage_log.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"stage": a.stage, "status": a.status, "note": a.note, "time": state["updated_at"]}, ensure_ascii=False) + "\n")
-    print(f"{a.stage} -> {a.status}")
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Manually record a workflow stage status")
+    parser.add_argument("project", help="Path to a project folder")
+    parser.add_argument("stage", choices=STAGES)
+    parser.add_argument("status", choices=STATUSES)
+    parser.add_argument("--note", default="")
+    parser.add_argument("--force", action="store_true",
+                        help="Required to manually mark a stage PASSED")
+    args = parser.parse_args()
+    if args.status == "PASSED" and not args.force:
+        parser.error("manually marking PASSED requires --force and a --note explaining the evidence")
+    if args.status == "PASSED" and not args.note.strip():
+        parser.error("manually marking PASSED requires a non-empty --note")
+    update_state(resolve_project(args.project), args.stage, args.status, args.note)
+    print(f"{args.stage} -> {args.status}")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

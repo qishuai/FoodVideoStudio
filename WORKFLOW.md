@@ -20,15 +20,28 @@
 产物：`work/frames/`、`work/contact_sheet.jpg`。
 门禁：抽帧覆盖所有素材，抽帧失败有日志。
 
-## 阶段 4：ANALYSIS
-逐个素材分析可见内容、动作、食材、镜头质量、可能的制作顺序。音频存在时，先区分人声与环境声。
+## 阶段 4：ANALYSIS（按 plan_mode 分述）
+- `model`（默认）：不可跳过。模型逐个素材分析可见内容、动作、食材、镜头质量、制作顺序，
+  把 copy.txt 每句文案对齐到动作发生的时间点，并在 visual_analysis.json 逐句写明
+  对齐的素材、动作与秒数依据。音频存在时，先区分人声与环境声。
+- `rule`：copy.txt 存在时跳过视觉分析（pipeline 直接 PASSED 并注明）；
+  无 copy.txt 时 ANALYSIS/PLAN 直接 BLOCKED，提示补 copy.txt 或切换 plan_mode=model。
 产物：`work/visual_analysis.json`、`work/audio_analysis.json`（如适用）。
-门禁：事实、推断和未知项分开记录。
+门禁：事实、推断和未知项分开记录；`visual_analysis.json` 必须有逐镜头 source+description，pipeline 做内容校验。
 
-## 阶段 5：PLAN
-根据 TASK 和证据制定镜头顺序、裁切区间、节奏、字幕时间段、转场和调色。
-产物：`output/edit_plan.json` 或先写 `work/edit_plan.draft.json`，QC 前不发布最终版本。
-门禁：顺序与素材证据一致；没有证据的步骤不得补写。
+## 阶段 5：PLAN（按 plan_mode 分述）
+- `model`（默认）：模型根据 TASK、copy.txt 固定文案和阶段 4 的分析写 `output/edit_plan.json`，
+  在护栏内选镜（开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每条中间素材
+  至少出现一次不许漏剪、每段 0.8–3.5 秒、speed 0.5–2.0、subtitle_text 与 copy.txt
+  逐字一致且顺序相同、首尾镜头不带字幕、总时长在 target_duration_sec ±2 秒内，
+  同一素材可拆多段凑时长）。
+  没有 edit_plan 时 PLAN 直接 BLOCKED，不会自动生成。校验通过后代码自动把选定区间
+  回写 copy.txt（原稿存 copy.original.txt）并把 plan_mode 切为 rule 冻结复现。
+- `rule`：copy.txt 已带精确区间时，PLAN 阶段自动用 generate_plan.py 按固定规则生成计划
+  （编号排序、首尾成品、中间顺序、字幕绑镜头），模型不参与选镜。
+  没有 copy.txt 又没有 edit_plan 就 BLOCKED，模型不得自创文案。
+产物：`output/edit_plan.json`（`work/edit_plan.draft.json` 只是草稿，流水线既不采用也不自动提升，必须显式确认为正式计划）。
+门禁：顺序与素材证据一致；没有证据的步骤不得补写；edit_plan 必须通过结构校验（源文件在 input/original 内、时间范围、speed/fit/转场/调色范围、输出参数），model 模式另加护栏校验。
 
 ## 阶段 6：SUBTITLES
 按 AGENTS.md 的字幕证据规则处理。
@@ -37,13 +50,44 @@
 
 ## 阶段 7：RENDER
 先输出 `work/rendered_candidate.mp4`。保留原素材不动。
-门禁：渲染命令成功、候选文件存在且非空。
+门禁：渲染命令成功、候选文件存在且非空；render_meta.json 记录 edit_plan/字幕/输入/候选片指纹。音频按 project.json 的 audio_mode：muted 无音轨，retain 保留原声。中间段近无损编码，烧字幕才用最终质量。
 
 ## 阶段 8：QC
 检查媒体参数、完整解码、音轨数量、字幕时间戳、时长、黑屏/异常静帧、画面裁切和字幕可读性。抽查开头、中段、结尾及每条字幕对应画面。
 产物：`output/validation_report.json`。
-门禁：所有强制项 PASS。无法检查写 NOT_VERIFIED；失败项修复后重跑 QC。
+门禁：所有强制项 PASS，包括时长范围、码率下限、黑屏、字幕时间戳、音轨模式、渲染指纹新鲜度、视觉签核。
+QC 先生成 work/qc_frames/；查看画面后写 work/visual_qc_review.json 签核（模板 templates/visual_qc_review.template.json），再重跑 QC。
+无法检查写 NOT_VERIFIED 且强制项未签核时整体不通过；失败项修复后重跑 QC。
 
 ## 阶段 9：DELIVER
-QC 通过后将候选视频发布为 `output/final.mp4`，生成 `preview.jpg` 和 `report.txt`。
+渲染与 QC 以 4K 母版（2160×3840，config export.master）为对象。QC 通过且指纹仍一致时，才原子发布双导出：`output/final_4k.mp4`（母版，传抖音/小红书/B站/YouTube，网页端上传）与 `output/final.mp4`（lanczos 降到 1080×1920 平台版，传快手/存档），并生成 `preview.jpg` 和中文 `report.txt`。旧 1080 计划只发布 final.mp4，不生成假 4K。指纹不一致或交付失败时不产生新成片，并写 STALE_WARNING.txt 提醒旧成片不要发布。
 最终核对交付文件清单。没有全部必需文件或 QC 未通过，不得报告完成。
+
+## 环境与维护
+- 换机器/换启动方式先跑 `python scripts/doctor.py`（Python 3.10+、ffmpeg/ffprobe 定位、编码器、
+  以及 zscale/tonemap/loudnorm/ass 滤镜是否齐全；缺 zscale 时 HDR 素材无法转 SDR，doctor 会报 NOT READY）。
+  工具定位顺序：环境变量 FVS_FFMPEG/FVS_FFPROBE > config/default.json 的 tools > PATH > 常见安装目录。
+- 新菜建项目：`python scripts/create_project.py 菜名 [--audio muted|retain] [--plan-mode model|rule]`
+  （plan_mode 默认 model），会生成 TASK.md、project.json、copy.txt（固定文案模板）和 input/original。
+  建好后把素材编号放进 input/original、把固定文案一行一条写进 copy.txt（纯文案即可，
+  精确时间由 model 选镜后自动冻结回写，不用手标）。
+- 清理中间文件：`python scripts/cleanup_project.py --project projects/<菜品>`（默认只预览，--apply 才删；不碰原素材和交付物）。
+
+## 确定性规则（任意模型成片一致）
+- 选镜：文件名编号排序，首=开头成品（opening_sec，默认3s），尾=结尾成品（closing_sec，默认3s），中间按编号。
+- 时长：copy.txt 绑定精确时间 > segment_sec（默认2s）顺序切段 > 目标时长均分；speed 默认1.0，cut转场。
+- 字幕：copy.txt 一行一条绑镜头，时间由镜头时间轴自动生成；相邻同文案自动合并。
+- 音频：project.json audio_mode 定死；retain 每段 loudnorm -16 LUFS。
+- 色彩：HDR/BT.2020 经 zscale+tonemap 转 SDR BT.709 并打标签；旋转显式处理；4K lanczos 降到1080x1920。
+
+## 选镜双模式（plan_mode）
+- `rule`：generate_plan.py 按 copy.txt 精确区间生成计划，ANALYSIS 可跳过，模型不参与选镜。只适用于 copy.txt 已带精确时间的项目；无精确时间时从头顺序切，字幕与动作对不上。
+- `model`（默认）：模型必须先看 work/frames（此模式抽帧加密到0.5秒）写 visual_analysis.json，再写 output/edit_plan.json 选镜，把每句文案对齐到动作时间点；
+  护栏：开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每条中间素材至少出现一次
+  不许漏剪、每段0.8-3.5秒、speed 0.5-2.0、subtitle_text 与 copy.txt 逐字一致且顺序相同、
+  首尾镜头不带字幕、总时长在 target_duration_sec ±2 秒内。PLAN 校验不过直接 FAILED。
+  PLAN 通过后代码自动把区间回写 copy.txt（原稿存 copy.original.txt）并把 plan_mode 切为 rule，
+  之后重跑/换模型都按冻结区间精确复现。配强模型跑第一次。
+- 切换方式：改项目 project.json 的 plan_mode，或建项目时 `create_project.py 菜名 --plan-mode model`。
+
+桌面端：根目录 `启动桌面端.bat`（`桌面端.py`，本地网页界面 http.server 零依赖，自动开浏览器）负责建项目准备阶段，写 project.json 新字段 export_mode(dual/1080/4k)/grade_preset(off/food/light)/subtitle_enabled/subtitle_size/title_text/platforms 并生成 WorkBuddy 指令；渲染画布、调色、字幕、标题与交付版本均按这些字段生效，plan 已有非中性 color_grade 时调色预设不叠加。

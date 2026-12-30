@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
+import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
 
 from fvs_common import (
     ensure_project_dirs,
-    find_tool,
+    is_link as _is_link,
     load_config,
     read_json,
     resolve_project,
     run_cmd,
+    safe_rmtree as _safe_rmtree,
     update_state,
     utc_now_iso,
+    validated_tool,
     write_json,
 )
 
@@ -31,6 +36,11 @@ def _sample_timestamps(duration: float, interval: float, min_n: int, max_n: int)
     return [round(step * (i + 1), 3) for i in range(count)]
 
 
+def _drawtext_escape(text: str) -> str:
+    text = re.sub(r"[^A-Za-z0-9_ .\-]", "_", text)
+    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
 def _build_contact_sheet(
     ffmpeg: str,
     image_paths: list[Path],
@@ -38,46 +48,37 @@ def _build_contact_sheet(
     cols: int,
     tile_w: int,
     log_file: Path,
+    labels: list[str] | None = None,
 ) -> tuple[bool, str | None]:
+    """Contact sheet with filename+timestamp burned under each tile, so the
+    agent can map a tile back to (source, time) without guessing order."""
     if not image_paths:
         return False, "No frames available for contact sheet"
     rows = math.ceil(len(image_paths) / cols)
-    list_file = output_path.with_suffix(".concat.txt")
-    with list_file.open("w", encoding="utf-8") as f:
-        for img in image_paths:
-            escaped = img.resolve().as_posix().replace("'", r"'\''")
-            f.write(f"file '{escaped}'\n")
     tile_h = int(round(tile_w * 16 / 9))
-    vf = (
-        f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
-        f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
-        f"tile={cols}x{rows}:margin=6:padding=6:color=0x1f1f1f"
-    )
+    labels = labels or [""] * len(image_paths)
+    inputs: list[str] = []
+    for img in image_paths:
+        inputs.extend(["-i", str(img)])
+    parts: list[str] = []
+    for i, label in enumerate(labels):
+        chain = (f"[{i}:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                 f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black")
+        if label:
+            chain += (f",drawtext=text='{_drawtext_escape(label)}':fontsize=20:"
+                      "fontcolor=white:borderw=2:bordercolor=black:x=6:y=h-28")
+        parts.append(chain + f"[t{i}]")
+    layout = "|".join(f"{(i % cols) * tile_w}_{(i // cols) * tile_h}" for i in range(len(image_paths)))
+    grid_inputs = "".join(f"[t{i}]" for i in range(len(image_paths)))
+    parts.append(f"{grid_inputs}xstack=inputs={len(image_paths)}:layout={layout}[sheet]")
     cmd = [
-        ffmpeg,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(list_file),
-        "-vf",
-        vf,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "3",
-        str(output_path),
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        *inputs,
+        "-filter_complex", ";".join(parts),
+        "-map", "[sheet]",
+        "-frames:v", "1", "-q:v", "3", str(output_path),
     ]
-    res = run_cmd(cmd, log_file=log_file)
-    try:
-        list_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+    res = run_cmd(cmd, log_file=log_file, timeout=120)
     if res.returncode != 0 or not output_path.exists():
         return False, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
     return True, None
@@ -86,21 +87,36 @@ def _build_contact_sheet(
 def run_frames(project: Path, config_path: Path | None = None) -> int:
     cfg = load_config(config_path)
     frames_cfg = cfg.get("frames", {})
-    interval = float(frames_cfg.get("interval_sec", 1.0))
-    min_n = int(frames_cfg.get("min_frames_per_clip", 2))
-    max_n = int(frames_cfg.get("max_frames_per_clip", 12))
-    thumb_w = int(frames_cfg.get("thumb_width", 360))
-    cols = int(frames_cfg.get("contact_sheet_cols", 4))
-    max_tiles = int(frames_cfg.get("contact_sheet_max_tiles", 48))
+    try:
+        interval = float(frames_cfg.get("interval_sec", 1.0))
+        min_n = int(frames_cfg.get("min_frames_per_clip", 2))
+        max_n = int(frames_cfg.get("max_frames_per_clip", 12))
+        thumb_w = int(frames_cfg.get("thumb_width", 360))
+        cols = int(frames_cfg.get("contact_sheet_cols", 4))
+        max_tiles = int(frames_cfg.get("contact_sheet_max_tiles", 48))
+    except (TypeError, ValueError):
+        interval, min_n, max_n, thumb_w, cols, max_tiles = -1.0, 0, 0, 0, 0, 0
+    config_ok = (0.1 <= interval <= 10.0 and 1 <= min_n <= max_n <= 120
+                 and 64 <= thumb_w <= 1920 and 1 <= cols <= 12 and cols <= max_tiles <= 400)
+    from fvs_common import plan_mode
 
+    if plan_mode(project) == "model":
+        # Denser sampling so the agent can locate action timestamps precisely.
+        interval = min(interval, 0.5)
+        max_n = max(max_n, 24)
     dirs = ensure_project_dirs(project)
+    if not config_ok:
+        update_state(project, "FRAMES", "FAILED",
+                     "invalid frames config (interval/min/max/thumb/cols/max_tiles out of range)")
+        print("[FRAMES] FAILED: invalid frames config values")
+        return 1
     log_file = dirs["logs"] / "stage_frames.log"
     update_state(project, "FRAMES", "RUNNING", "Extracting representative frames")
 
-    ffmpeg = find_tool("ffmpeg")
+    ffmpeg, tool_err = validated_tool("ffmpeg", cfg, log_file)
     if not ffmpeg:
-        update_state(project, "FRAMES", "FAILED", "ffmpeg not found in PATH")
-        print("[FRAMES] FAILED: ffmpeg not found")
+        update_state(project, "FRAMES", "FAILED", tool_err or "ffmpeg not found")
+        print(f"[FRAMES] FAILED: {tool_err or 'ffmpeg not found'}")
         return 1
 
     inv_path = dirs["work"] / "media_inventory.json"
@@ -110,31 +126,81 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
         print("[FRAMES] FAILED: run MEDIA stage first")
         return 1
 
-    valid_files = [f for f in inventory["files"] if f.get("status") == "OK"]
+    valid_files = [f for f in inventory["files"] if isinstance(f, dict) and f.get("status") == "OK"]
     if not valid_files:
         update_state(project, "FRAMES", "FAILED", "No valid files in media_inventory.json")
         print("[FRAMES] FAILED: no valid files")
         return 1
+    # Validate every record BEFORE touching previous frames: sources must be
+    # inside input/original, exist, and match the inventory fingerprint.
+    input_dir = (project / "input" / "original").resolve()
+    sources: list[Path] = []
+    for rec in valid_files:
+        raw_path = str(rec.get("path") or "")
+        src = Path(raw_path)
+        src = src if src.is_absolute() else project / src
+        try:
+            resolved = src.resolve()
+        except OSError:
+            resolved = src
+        if input_dir not in resolved.parents or not resolved.is_file():
+            update_state(project, "FRAMES", "FAILED",
+                         f"inventory source missing/outside input: {raw_path}; re-run MEDIA")
+            print(f"[FRAMES] FAILED: stale inventory entry {raw_path}; re-run MEDIA")
+            return 1
+        if rec.get("size_bytes") is not None and resolved.stat().st_size != rec["size_bytes"]:
+            update_state(project, "FRAMES", "FAILED",
+                         f"source changed since MEDIA: {resolved.name}; re-run MEDIA")
+            print(f"[FRAMES] FAILED: {resolved.name} changed since MEDIA; re-run MEDIA")
+            return 1
+        if rec.get("mtime_ns") is not None and resolved.stat().st_mtime_ns != rec["mtime_ns"]:
+            update_state(project, "FRAMES", "FAILED",
+                         f"source changed since MEDIA: {resolved.name}; re-run MEDIA")
+            print(f"[FRAMES] FAILED: {resolved.name} changed since MEDIA; re-run MEDIA")
+            return 1
+        sources.append(resolved)
 
-    # Reset previous extracted frames cleanly
-    if dirs["frames"].exists():
-        shutil.rmtree(dirs["frames"])
-    dirs["frames"].mkdir(parents=True, exist_ok=True)
+    # Extract into a temp sibling; swap in only on success so a failed run
+    # never destroys the previous usable frames.
+    tmp_frames = dirs["work"] / f"frames.tmp.{os.getpid()}"
+    if tmp_frames.exists():
+        _safe_rmtree(project, tmp_frames)
+    tmp_frames.mkdir(parents=True)
 
     manifest_clips: list[dict[str, Any]] = []
     all_frames: list[Path] = []
+    frame_labels: list[str] = []
+    frames_by_clip: list[list[tuple[Path, str]]] = []
     errors: list[dict[str, str]] = []
+    attempted = 0
 
-    for rec in valid_files:
-        src = Path(rec["path"])
+    for clip_idx, (rec, src) in enumerate(zip(valid_files, sources), start=1):
         duration = float(rec.get("duration_sec") or 0.0)
-        clip_dir = dirs["frames"] / src.stem
+        digest = hashlib.sha256(src.name.encode("utf-8")).hexdigest()[:8]
+        safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", src.stem)[:40] or "clip"
+        clip_dir = tmp_frames / f"{clip_idx:02d}_{safe_stem}_{digest}"
         clip_dir.mkdir(parents=True, exist_ok=True)
+        video_info = rec.get("video") or {}
+        stream_index = video_info.get("stream_index")
+        transfer = str(video_info.get("color_transfer") or "")
+        is_hdr = transfer in {"smpte2084", "arib-std-b67"}
+        clip_frames: list[tuple[Path, str]] = []
         timestamps = _sample_timestamps(duration, interval, min_n, max_n)
         extracted: list[dict[str, Any]] = []
 
         for idx, ts in enumerate(timestamps, start=1):
+            attempted += 1
             out_img = clip_dir / f"f_{idx:02d}_{ts:06.2f}s.jpg"
+            vf_parts: list[str] = []
+            if is_hdr:
+                # Tone-map HDR frames; raw PQ JPEGs look washed out and the
+                # agent misjudges the shot.
+                vf_parts.append(
+                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                )
+            vf_parts.append(f"scale={thumb_w}:-2")
+            map_args = ["-map", f"0:{stream_index}"] if isinstance(stream_index, int) else ["-map", "0:v:0"]
             cmd = [
                 ffmpeg,
                 "-y",
@@ -145,18 +211,22 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
                 f"{ts:.3f}",
                 "-i",
                 str(src),
+                *map_args,
                 "-frames:v",
                 "1",
                 "-vf",
-                f"scale={thumb_w}:-2",
+                ",".join(vf_parts),
                 "-q:v",
                 "4",
                 str(out_img),
             ]
-            res = run_cmd(cmd, log_file=log_file)
+            res = run_cmd(cmd, log_file=log_file, timeout=60)
             if res.returncode == 0 and out_img.exists() and out_img.stat().st_size > 0:
                 extracted.append({"time_sec": ts, "path": str(out_img)})
                 all_frames.append(out_img)
+                label = f"{src.name} {ts:.1f}s"
+                frame_labels.append(label)
+                clip_frames.append((out_img, label))
             else:
                 errors.append(
                     {
@@ -171,21 +241,47 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
                 "filename": rec["filename"],
                 "duration_sec": duration,
                 "frame_count": len(extracted),
+                "attempted": len(timestamps),
                 "frames": extracted,
             }
         )
+        frames_by_clip.append(clip_frames)
 
-    # Pick evenly spaced subset for contact sheet if too many frames
-    sheet_frames = all_frames
-    if len(all_frames) > max_tiles:
-        step = len(all_frames) / max_tiles
-        sheet_frames = [all_frames[int(i * step)] for i in range(max_tiles)]
+    # Contact sheet subset: round-robin per clip so every source is
+    # represented even when the tile cap kicks in.
+    sheet_pairs: list[tuple[Path, str]] = []
+    if len(all_frames) <= max_tiles:
+        sheet_pairs = list(zip(all_frames, frame_labels))
+    else:
+        depth = 0
+        while len(sheet_pairs) < max_tiles:
+            progressed = False
+            for clip_frames in frames_by_clip:
+                if depth < len(clip_frames) and len(sheet_pairs) < max_tiles:
+                    sheet_pairs.append(clip_frames[depth])
+                    progressed = True
+            if not progressed:
+                break
+            depth += 1
+    sheet_frames = [p for p, _ in sheet_pairs]
+    sheet_labels = [label for _, label in sheet_pairs]
 
     contact_sheet = dirs["work"] / "contact_sheet.jpg"
+    if _is_link(contact_sheet):
+        _safe_rmtree(project, tmp_frames)
+        update_state(project, "FRAMES", "FAILED", "work/contact_sheet.jpg is a link; refusing to overwrite")
+        print("[FRAMES] FAILED: contact_sheet.jpg is a link")
+        return 1
+    sheet_tmp = dirs["work"] / f"contact_sheet.tmp.{os.getpid()}.jpg"
     sheet_ok, sheet_err = _build_contact_sheet(
-        ffmpeg, sheet_frames, contact_sheet, cols=cols, tile_w=thumb_w, log_file=log_file
+        ffmpeg, sheet_frames, sheet_tmp, cols=cols, tile_w=thumb_w,
+        log_file=log_file, labels=sheet_labels,
     )
 
+    # Manifest paths use the final frames dir (temp dir is swapped into it).
+    for clip in manifest_clips:
+        for frame in clip["frames"]:
+            frame["path"] = str(dirs["frames"] / Path(frame["path"]).relative_to(tmp_frames))
     manifest = {
         "generated_at": utc_now_iso(),
         "total_clips": len(manifest_clips),
@@ -198,13 +294,42 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
     }
     write_json(dirs["work"] / "frames_manifest.json", manifest)
 
+    uncovered = [c["filename"] for c in manifest_clips if c["frame_count"] == 0]
+    if uncovered:
+        sheet_ok = False
+        sheet_err = f"No frames extracted for: {uncovered}"
+    # Success-rate gate: a clip with most frames missing misaligns model
+    # shot selection, so partial extraction is a failure, not a pass.
+    weak = [c["filename"] for c in manifest_clips
+            if c["attempted"] and c["frame_count"] / c["attempted"] < 0.8]
+    if weak:
+        sheet_ok = False
+        sheet_err = f"frame extraction below 80% for: {weak}"
+    if attempted and len(all_frames) / attempted < 0.9:
+        sheet_ok = False
+        sheet_err = f"overall frame extraction {len(all_frames)}/{attempted} below 90%"
     ok = len(all_frames) > 0 and sheet_ok
     if ok:
+        # Swap temp frames in only now that extraction is proven good.
+        try:
+            if dirs["frames"].exists():
+                _safe_rmtree(project, dirs["frames"])
+            tmp_frames.replace(dirs["frames"])
+            sheet_tmp.replace(contact_sheet)
+        except (OSError, ValueError) as exc:
+            update_state(project, "FRAMES", "FAILED", f"frames swap failed: {exc}")
+            print(f"[FRAMES] FAILED: {exc}")
+            return 1
         note = f"clips={len(manifest_clips)}, frames={len(all_frames)}, errors={len(errors)}"
         update_state(project, "FRAMES", "PASSED", note)
         print(f"[FRAMES] PASSED ({note})")
         return 0
 
+    sheet_tmp.unlink(missing_ok=True)
+    try:
+        _safe_rmtree(project, tmp_frames)
+    except (OSError, ValueError):
+        pass
     update_state(project, "FRAMES", "FAILED", sheet_err or "Frame extraction failed")
     print(f"[FRAMES] FAILED: {sheet_err or 'no frames extracted'}")
     return 1

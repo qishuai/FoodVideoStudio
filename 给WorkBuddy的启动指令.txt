@@ -1,5 +1,9 @@
 请先读取根目录 AGENTS.md、WORKFLOW.md、SUBTITLE_GUIDE.md 和 README.md。
-本次只处理 projects/2026-12-29_beibei_pumpkin_beef/ 这个项目。
-先检查 TASK.md 和 input/original/，按阶段门禁执行；不要混用其他项目素材，不要修改原始视频。
+本次只处理 projects/<把这里换成本次菜品项目目录>/ 这个项目。
+先运行 python scripts/doctor.py 确认环境，再检查该项目的 project.json、TASK.md 和 input/original/，按阶段门禁执行；不要混用其他项目素材，不要修改原始视频。
+音频模式以 project.json 的 audio_mode 为准（muted=完全静音删除音频流，retain=保留原声）；没填就先问我，不要猜。
+选镜模式看 project.json 的 plan_mode（默认 model）：model=你看抽帧选镜，把每句文案对齐到动作发生的时间点，必须守护栏（开头第一个素材、结尾最后一个素材、中间按编号顺序、每段0.8-3.5秒、字幕文案与 copy.txt 逐字一致）；PLAN 通过后系统会自动把时间冻结进 copy.txt 并切到 rule。rule=按 copy.txt 精确区间生成，你不参与选镜。文案在 copy.txt，不许改文案；copy.txt 缺失就停下问我。模式不许你自己切换。
 字幕必须逐条记录 ASR/VISUAL/USER 依据；没有口播时不要声称进行了语音识别。无法确认的内容不要猜。
-最终必须通过 QC 才能交付 final.mp4 和其余规定文件。任何未完成或无法验证的项目都如实报告。
+QC 阶段生成 work/qc_frames/ 后，必须实际查看画面（开头成品、字幕可读不遮挡、结尾特写、无黑屏拉伸），
+把签核写进 work/visual_qc_review.json（status/candidate_sha256/reviewer/checked_at），再重跑 QC。
+最终必须通过 QC 才能双导出交付 final_4k.mp4（4K 母版，传抖音/小红书/B站/YouTube，提醒我用网页端上传）+ final.mp4（1080 平台版，传快手/存档）和其余规定文件。任何未完成或无法验证的项目都如实报告，不要把旧成片当新成片。

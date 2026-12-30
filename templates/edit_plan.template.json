@@ -5,10 +5,12 @@
     "width": 1080,
     "height": 1920,
     "fps": 30,
-    "muted": true,
-    "crf": 20,
+    "muted": false,
+    "crf": 18,
     "preset": "medium",
-    "target_duration_sec": 28.0
+    "target_duration_sec": 28.0,
+    "hw_quality": 18,
+    "audio_mode": "retain"
   },
   "color_grade": {
     "brightness": 0.0,
@@ -32,7 +34,35 @@
         "type": "cut",
         "duration": 0.0
       },
-      "note": "Example only: replace with actual files from input/original/"
+      "note": "Opening finished dish (first source, no subtitle)"
+    },
+    {
+      "id": "shot_02",
+      "source": "02_step.mp4",
+      "start": 2.0,
+      "end": 4.0,
+      "speed": 1.0,
+      "fit": "cover",
+      "transition_after": {
+        "type": "cut",
+        "duration": 0.0
+      },
+      "note": "Process shot; subtitle bound to clip",
+      "subtitle_text": "放主食贝贝南瓜"
+    },
+    {
+      "id": "shot_03",
+      "source": "03_finished_closeup.mp4",
+      "start": 0.0,
+      "end": 3.0,
+      "speed": 1.0,
+      "fit": "cover",
+      "transition_after": {
+        "type": "cut",
+        "duration": 0.0
+      },
+      "note": "Closing finished dish (last source, no subtitle)"
     }
-  ]
+  ],
+  "_comment": "model 模式产物示例：首尾成品镜头不带字幕，中间镜头 subtitle_text 必须与 copy.txt 逐字一致且顺序相同；output.muted/audio_mode 按项目 project.json 的 audio_mode 填（muted=true/audio_mode=muted 或 muted=false/audio_mode=retain），不要照抄本例。"
 }

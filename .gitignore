@@ -3,6 +3,7 @@
 .workbuddy-ai/
 .screenshots/
 .trae/
+*.miora
 
 # ---- 环境变量（密钥不进仓库）----
 .env
@@ -17,17 +18,10 @@ __pycache__/
 
 # ---- 日志 ----
 *.log
-projects/*/logs/
 
-# ---- 项目目录：仅保留示例项目，其余新建菜品项目默认不提交 ----
+# ---- 菜品项目：整体不提交（桌面端生成，素材/成片/文案都在本地）----
 projects/*
-!projects/2026-12-29_beibei_pumpkin_beef/
-projects/2026-12-29_beibei_pumpkin_beef/input/original/*
-!projects/2026-12-29_beibei_pumpkin_beef/input/original/*.txt
-!projects/2026-12-29_beibei_pumpkin_beef/input/original/*.md
-projects/2026-12-29_beibei_pumpkin_beef/work/
-projects/2026-12-29_beibei_pumpkin_beef/output/
-projects/2026-12-29_beibei_pumpkin_beef/logs/
+!projects/.gitkeep
 
 # 兜底：避免误把大视频提交进仓库
 *.mp4
@@ -37,9 +31,18 @@ projects/2026-12-29_beibei_pumpkin_beef/logs/
 *.m4v
 *.mts
 *.m2ts
+*.webm
 
 # ---- 系统 / 编辑器 ----
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/settings.json
+
+# ---- shared 共用素材：只提交说明，字体/媒体本体不进仓库 ----
+shared/*
+!shared/README.md
+
+# ---- 桌面端本地状态（记住上次选择，不提交）----
+.desktop_state.json
+.desktop_uploads/

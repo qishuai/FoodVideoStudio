@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
 from fvs_common import (
     ensure_project_dirs,
+    extract_rotation,
     list_input_videos,
+    load_config,
     parse_fraction,
     probe_media,
+    read_project_settings,
     resolve_project,
     safe_float,
     safe_int,
@@ -20,25 +25,33 @@ from fvs_common import (
 )
 
 
+def _probe_with_config(path: Path, cfg: dict, log_file: Path):
+    """Thin wrapper over fvs_common.probe_media honoring config.tools.ffprobe."""
+    return probe_media(path, log_file=log_file, config=cfg)
+
+
+def _primary_video_stream(streams: list[dict]) -> dict | None:
+    """Largest real video stream; attached_pic cover art is not video."""
+    candidates = [
+        s for s in streams
+        if s.get("codec_type") == "video"
+        and not (s.get("disposition") or {}).get("attached_pic")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda s: (safe_int(s.get("width")) or 0) * (safe_int(s.get("height")) or 0))
+
+
 def _extract_rotation(stream: dict[str, Any]) -> int:
-    tags = stream.get("tags") or {}
-    if "rotate" in tags:
-        rot = safe_int(tags.get("rotate"), 0) or 0
-        return rot % 360
-    for side in stream.get("side_data_list") or []:
-        if "rotation" in side:
-            rot = safe_int(side.get("rotation"), 0) or 0
-            return (-rot) % 360
-    return 0
+    """Thin wrapper over fvs_common.extract_rotation (single source of truth)."""
+    return extract_rotation(stream)
 
 
-def _summarize_probe(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+def _summarize_probe(path: Path, data: dict[str, Any], project: Path | None = None) -> dict[str, Any]:
     fmt = data.get("format") or {}
     streams = data.get("streams") or []
-    video_streams = [s for s in streams if s.get("codec_type") == "video"]
     audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
-
-    primary_v = video_streams[0] if video_streams else None
+    primary_v = _primary_video_stream(streams)
     width = safe_int(primary_v.get("width")) if primary_v else None
     height = safe_int(primary_v.get("height")) if primary_v else None
     rotation = _extract_rotation(primary_v) if primary_v else 0
@@ -54,7 +67,7 @@ def _summarize_probe(path: Path, data: dict[str, Any]) -> dict[str, Any]:
         )
 
     duration = safe_float(fmt.get("duration"))
-    if duration is None and primary_v:
+    if (duration is None or duration <= 0) and primary_v:
         duration = safe_float(primary_v.get("duration"))
 
     audio_info = [
@@ -68,16 +81,37 @@ def _summarize_probe(path: Path, data: dict[str, Any]) -> dict[str, Any]:
         for s in audio_streams
     ]
 
+    problems: list[str] = []
+    if not primary_v:
+        problems.append("No video stream found")
+    else:
+        if not duration or duration <= 0:
+            problems.append("duration missing or zero")
+        if not width or not height:
+            problems.append("width/height missing")
+        if not fps or fps <= 0:
+            problems.append("fps missing")
+    try:
+        stat = path.stat()
+        size_bytes, mtime_ns = stat.st_size, stat.st_mtime_ns
+    except OSError:
+        size_bytes, mtime_ns = 0, 0
+    rel_path = f"input/original/{path.name}"
+    fingerprint = hashlib.sha256(
+        f"{path.name}\0{size_bytes}\0{mtime_ns}".encode("utf-8")).hexdigest()
     return {
         "filename": path.name,
-        "path": str(path),
-        "size_bytes": path.stat().st_size,
-        "status": "OK" if primary_v else "ERROR",
-        "error": None if primary_v else "No video stream found",
+        "path": rel_path,
+        "size_bytes": size_bytes,
+        "mtime_ns": mtime_ns,
+        "fingerprint": fingerprint,
+        "status": "OK" if not problems else "ERROR",
+        "error": "; ".join(problems) if problems else None,
         "format_name": fmt.get("format_name"),
         "duration_sec": round(duration, 4) if duration is not None else None,
         "bit_rate": safe_int(fmt.get("bit_rate")),
         "video": {
+            "stream_index": primary_v.get("index") if primary_v else None,
             "codec": primary_v.get("codec_name") if primary_v else None,
             "pix_fmt": primary_v.get("pix_fmt") if primary_v else None,
             "coded_width": width,
@@ -86,6 +120,10 @@ def _summarize_probe(path: Path, data: dict[str, Any]) -> dict[str, Any]:
             "display_width": display_w,
             "display_height": display_h,
             "fps": fps,
+            "color_space": primary_v.get("color_space"),
+            "color_primaries": primary_v.get("color_primaries"),
+            "color_transfer": primary_v.get("color_transfer"),
+            "color_range": primary_v.get("color_range"),
         }
         if primary_v
         else None,
@@ -94,7 +132,8 @@ def _summarize_probe(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_media(project: Path) -> int:
+def run_media(project: Path, config_path: Path | None = None) -> int:
+    cfg = load_config(config_path)
     dirs = ensure_project_dirs(project)
     log_file = dirs["logs"] / "stage_media.log"
     update_state(project, "MEDIA", "RUNNING", "Scanning input/original/")
@@ -104,7 +143,7 @@ def run_media(project: Path) -> int:
         inventory = {
             "scanned_at": utc_now_iso(),
             "project": project.name,
-            "input_dir": str(dirs["input"]),
+            "input_dir": "input/original",
             "total_files": 0,
             "valid_files": 0,
             "failed_files": 0,
@@ -123,21 +162,27 @@ def run_media(project: Path) -> int:
     total_duration = 0.0
 
     for path in videos:
-        probe, err = probe_media(path, log_file=log_file)
-        if err or probe is None:
+        try:
+            probe, err = _probe_with_config(path, cfg, log_file)
+            if err or probe is None:
+                raise ValueError(err or "Unknown ffprobe error")
+            rec = _summarize_probe(path, probe, project)
+        except Exception as exc:  # one bad/vanished file must not kill MEDIA
             failed_count += 1
+            try:
+                size_bytes = path.stat().st_size
+            except OSError:
+                size_bytes = 0
             records.append(
                 {
                     "filename": path.name,
-                    "path": str(path),
-                    "size_bytes": path.stat().st_size,
+                    "path": f"input/original/{path.name}",
+                    "size_bytes": size_bytes,
                     "status": "ERROR",
-                    "error": err or "Unknown ffprobe error",
+                    "error": str(exc),
                 }
             )
             continue
-
-        rec = _summarize_probe(path, probe)
         records.append(rec)
         if rec["status"] == "OK":
             valid_count += 1
@@ -148,7 +193,7 @@ def run_media(project: Path) -> int:
     inventory = {
         "scanned_at": utc_now_iso(),
         "project": project.name,
-        "input_dir": str(dirs["input"]),
+        "input_dir": "input/original",
         "total_files": len(records),
         "valid_files": valid_count,
         "failed_files": failed_count,
@@ -164,9 +209,25 @@ def run_media(project: Path) -> int:
 
     status_note = f"valid={valid_count}, failed={failed_count}, duration={total_duration:.2f}s"
     if failed_count > 0:
-        update_state(project, "MEDIA", "PASSED", status_note + " (check failed_files)")
-    else:
-        update_state(project, "MEDIA", "PASSED", status_note)
+        raw_allow = read_project_settings(project).get("allow_failed_media") or []
+        if not isinstance(raw_allow, list) or not all(isinstance(x, str) for x in raw_allow):
+            update_state(project, "MEDIA", "FAILED",
+                         "project.json allow_failed_media must be a list of filenames")
+            print("[MEDIA] FAILED: allow_failed_media must be a list of filenames")
+            return 1
+        acknowledged = set(raw_allow)
+        failed_names = {r["filename"] for r in records if r.get("status") != "OK"}
+        unacknowledged = sorted(failed_names - acknowledged)
+        if unacknowledged:
+            update_state(
+                project, "MEDIA", "BLOCKED",
+                status_note + f"; unparseable: {unacknowledged}. Replace them, or list them in "
+                "project.json allow_failed_media to proceed without them.",
+            )
+            print(f"[MEDIA] BLOCKED: unparseable files {unacknowledged} (see work/media_inventory.json)")
+            return 1
+        status_note += " (failed files acknowledged in project.json)"
+    update_state(project, "MEDIA", "PASSED", status_note)
     print(f"[MEDIA] PASSED ({status_note})")
     return 0
 
@@ -174,8 +235,9 @@ def run_media(project: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="FoodVideoStudio MEDIA stage")
     parser.add_argument("--project", required=True, help="Path to dish project directory")
+    parser.add_argument("--config", type=Path, default=None, help="Optional config JSON path")
     args = parser.parse_args()
-    return run_media(resolve_project(args.project))
+    return run_media(resolve_project(args.project), config_path=args.config)
 
 
 if __name__ == "__main__":
