@@ -11,6 +11,7 @@
    原稿存 `copy.original.txt`），项目切到 `plan_mode=rule`；之后重跑/换模型
    都按冻结区间精确复现，时间线不再依赖模型判断。
 5. 代码据此自动生成 USER 证据（confidence=1.0），无需人工填 subtitle_evidence。
+6. 若用户在 `project.json` 设为 `subtitle_enabled=false`，成片不烧录字幕，但 `output/subtitles.srt` 仍会照常生成并交付。
 
 **优先级：copy.txt 固定文案 > ASR/VISUAL 生成。** 只有在没有 copy.txt
 且用户明确要求时，才走下面的 ASR/视觉证据流程；有 copy.txt 时不得绕开它

@@ -7,7 +7,7 @@
 
 ## 默认输出规格
 - 发布平台：小红书 / 抖音 / 快手 / B站 / YouTube（以项目 `project.json` 的 `platforms` 为准）
-- 目标时长：以项目 `project.json` 的 `target_duration_sec` 为准（默认约 25–30 秒，桌面端可选 10–180 秒）
+- 目标时长：以项目 `project.json` 的 `target_duration_sec` 为准（默认约 25–30 秒，桌面端默认 60 秒、可选 10–180 秒）
 - 画幅：9:16
 - 输出分辨率：4K 母版 2160×3840 + 平台版 1080×1920（由 `project.json` 的 `export_mode` 决定：dual / 1080 / 4k）
 - 帧率：30fps

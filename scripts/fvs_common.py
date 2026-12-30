@@ -755,6 +755,54 @@ def copy_file_sha256(project: Path) -> str | None:
     return sha256_file(copy_path) if copy_path else None
 
 
+_COPY_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)(?:@(\d+(?:\.\d+)?))?")
+
+
+def _looks_like_source(name: str) -> bool:
+    return Path(name).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def parse_copy(text: str) -> list[dict[str, Any]]:
+    """Parse copy.txt. A line is tagged only when it starts with a video
+    filename; otherwise the whole line is plain copy, so '|' inside copy
+    text is preserved. Tagged text may also contain '|'."""
+    entries: list[dict[str, Any]] = []
+    for raw in text.lstrip("\ufeff").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        entry: dict[str, Any] = {"text": line, "source": None, "start": None,
+                                 "end": None, "speed": None}
+        if "|" in line:
+            head, rest = line.split("|", 1)
+            head, rest = head.strip(), rest.strip()
+            if _looks_like_source(head):
+                entry["source"] = head
+                if "|" in rest:
+                    range_part, text_part = rest.split("|", 1)
+                    range_part, text_part = range_part.strip(), text_part.strip()
+                    m = _COPY_RANGE_RE.fullmatch(range_part)
+                    if not m:
+                        raise ValueError(
+                            f"copy.txt range must look like 2.0-4.0: {line!r}")
+                    entry["start"], entry["end"] = float(m.group(1)), float(m.group(2))
+                    if entry["end"] <= entry["start"]:
+                        raise ValueError(f"copy.txt range end must be after start: {line!r}")
+                    if m.group(3):
+                        entry["speed"] = float(m.group(3))
+                        if not 0.25 <= entry["speed"] <= 4.0:
+                            raise ValueError(
+                                f"copy.txt speed must be in [0.25, 4.0]: {line!r}")
+                    entry["text"] = text_part
+                else:
+                    entry["text"] = rest
+        # Tagged empty text = process shot without subtitle (freeze output).
+        if not entry["text"] and not entry["source"]:
+            raise ValueError(f"copy.txt line has empty text: {line!r}")
+        entries.append(entry)
+    return entries
+
+
 def plan_input_fingerprint(project: Path) -> str:
     """Bind a plan to its inputs: copy.txt content + project.json content +
     input material names/sizes. Any later edit changes the fingerprint."""

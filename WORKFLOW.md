@@ -50,7 +50,7 @@
 
 ## 阶段 7：RENDER
 先输出 `work/rendered_candidate.mp4`。保留原素材不动。
-门禁：渲染命令成功、候选文件存在且非空；render_meta.json 记录 edit_plan/字幕/输入/候选片指纹。音频按 project.json 的 audio_mode：muted 无音轨，retain 保留原声。中间段近无损编码，烧字幕才用最终质量。
+门禁：渲染命令成功、候选文件存在且非空；render_meta.json 记录 edit_plan/字幕/输入/候选片指纹。音频按 project.json 的 audio_mode：muted 无音轨，retain 保留原声。中间段近无损编码，无论是否烧字幕，最终都按最终质量 + minrate 下限重编码一次以保证成片规格统一。
 
 ## 阶段 8：QC
 检查媒体参数、完整解码、音轨数量、字幕时间戳、时长、黑屏/异常静帧、画面裁切和字幕可读性。抽查开头、中段、结尾及每条字幕对应画面。
@@ -60,7 +60,7 @@ QC 先生成 work/qc_frames/；查看画面后写 work/visual_qc_review.json 签
 无法检查写 NOT_VERIFIED 且强制项未签核时整体不通过；失败项修复后重跑 QC。
 
 ## 阶段 9：DELIVER
-渲染与 QC 以 4K 母版（2160×3840，config export.master）为对象。QC 通过且指纹仍一致时，才原子发布双导出：`output/final_4k.mp4`（母版，传抖音/小红书/B站/YouTube，网页端上传）与 `output/final.mp4`（lanczos 降到 1080×1920 平台版，传快手/存档），并生成 `preview.jpg` 和中文 `report.txt`。旧 1080 计划只发布 final.mp4，不生成假 4K。指纹不一致或交付失败时不产生新成片，并写 STALE_WARNING.txt 提醒旧成片不要发布。
+渲染与 QC 以 `export_mode` 指定的画布为对象（默认 `dual` 为 4K 母版 2160×3840，`config export.master`）。QC 通过且指纹仍一致时，才原子发布对应成片：`dual` 双导出 `output/final_4k.mp4`（母版，传抖音/小红书/B站/YouTube，网页端上传）与 `output/final.mp4`（lanczos 降到 1080×1920 平台版，传快手/存档）；`1080` 只交付 `final.mp4`（不生成假 4K）；`4k` 只交付 `final_4k.mp4`。同时生成 `preview.jpg` 和中文 `report.txt`。旧 1080 计划只发布 `final.mp4`，不生成假 4K。指纹不一致或交付失败时不产生新成片，并写 STALE_WARNING.txt 提醒旧成片不要发布。
 最终核对交付文件清单。没有全部必需文件或 QC 未通过，不得报告完成。
 
 ## 环境与维护

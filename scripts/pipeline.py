@@ -13,7 +13,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from fvs_common import (
     STAGES,
+    find_copy_path,
     locate_edit_plan,
+    parse_copy,
     plan_input_fingerprint,
     plan_mode,
     read_json,
@@ -49,9 +51,7 @@ def _blocked(project: Path, stage: str, detail: str) -> int:
 
 def _copy_texts(project: Path) -> tuple[list[str] | None, str | None]:
     """(fixed copy lines, error). None lines = no copy file at all."""
-    from generate_plan import find_copy_file, parse_copy
-
-    copy_file = find_copy_file(project)
+    copy_file = find_copy_path(project)
     if not copy_file:
         return None, None
     try:

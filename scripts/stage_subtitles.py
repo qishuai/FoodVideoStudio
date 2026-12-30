@@ -9,8 +9,10 @@ from typing import Any
 from fvs_common import (
     EVIDENCE_TYPES,
     ensure_project_dirs,
+    find_copy_path,
     load_config,
     locate_edit_plan,
+    parse_copy,
     parse_srt,
     plan_bound_subtitles,
     read_json,
@@ -98,10 +100,8 @@ def run_subtitles(project: Path, config_path: Path | None = None) -> int:
             update_state(project, "SUBTITLES", "PASSED", "subtitles disabled in edit_plan")
             print("[SUBTITLES] PASSED (subtitles disabled in edit_plan)")
             return 0
-        from generate_plan import find_copy_file, parse_copy
-
         bound = plan_bound_subtitles(plan)
-        copy_file = find_copy_file(project)
+        copy_file = find_copy_path(project)
         copy_texts: list[str] | None = None
         if copy_file:
             try:

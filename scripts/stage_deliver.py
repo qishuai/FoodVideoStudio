@@ -127,6 +127,12 @@ def _downscale_platform(ffmpeg: str, src: Path, out_path: Path, cfg: dict[str, A
     so a hardware-encoder platform export can fall below the 12Mbps bitrate
     floor on static food shots. Keep -minrate effective on the platform copy.
     """
+    enc_res = run_cmd([ffmpeg, "-hide_banner", "-encoders"], log_file=log_file, timeout=30)
+    if enc_res.returncode != 0 or "libx264" not in (enc_res.stdout or ""):
+        print("[DELIVER] ERROR: ffmpeg build lacks libx264, which is required for "
+              "platform downscale minrate enforcement; install a full ffmpeg build.",
+              flush=True)
+        return False
     platform = export_profile(cfg, "platform")
     video_cfg = cfg.get("video") or {}
     vf = (f"scale={platform['width']}:{platform['height']}:flags=lanczos"
