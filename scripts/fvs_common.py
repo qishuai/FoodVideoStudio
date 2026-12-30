@@ -225,6 +225,7 @@ def find_tool(name: str, config: dict[str, Any] | None = None) -> str | None:
     search_dirs = list(_COMMON_TOOL_DIRS)
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     if local_app_data:
+        search_dirs.append(str(Path(local_app_data) / "FoodVideoStudio" / "ffmpeg" / "bin"))
         search_dirs.append(str(Path(local_app_data) / "Microsoft" / "WinGet" / "Links"))
         winget_pkgs = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
         if winget_pkgs.exists():
