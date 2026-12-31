@@ -50,6 +50,12 @@ from fvs_common import (  # noqa: E402
     write_json,
 )
 
+from fvs_safety import (  # noqa: E402
+    build_material_index,
+    material_sort_key,
+    resolve_source_reference,
+)
+
 COPY_NAMES = ("copy.txt", "文案.txt")
 
 
@@ -58,8 +64,9 @@ def find_copy_file(project: Path) -> Path | None:
 
 
 def _sort_key(path: Path) -> tuple[int, str]:
-    m = re.match(r"(\d+)", path.name)
-    return (int(m.group(1)) if m else 9999, path.name)
+    # NFKC-aware numeric prefix sort: full-width digits/underscores and
+    # duplicated numbering (01_01＿成品展示.mp4) sort as their single number.
+    return material_sort_key(path.name)
 
 
 def _source_durations(project: Path, config: dict[str, Any] | None = None) -> dict[str, float]:
@@ -169,12 +176,18 @@ def build_plan(project: Path, config_path: Path | None = None) -> dict[str, Any]
 
     if tagged:
         cursors: dict[str, float] = {}
-        normalized = {name.replace("＿", "_"): name for name in durations}
+        source_index = build_material_index(names)
         order_index = {name: i for i, name in enumerate(names)}
         last_tagged_index = -1
         for entry in tagged:
-            source = normalized.get(str(entry["source"]).replace("＿", "_"), entry["source"])
-            if source not in durations:
+            raw_ref = str(entry["source"])
+            source = resolve_source_reference(raw_ref, source_index)
+            if source is None or source not in durations:
+                # legacy fallback (full-width underscore variants already
+                # covered by resolve_source_reference via NFKC)
+                legacy = raw_ref.replace("＿", "_")
+                source = legacy if legacy in durations else None
+            if source is None or source not in durations:
                 raise ValueError(f"copy.txt references unknown source: {entry['source']}")
             if order_index.get(source, 9999) < last_tagged_index:
                 raise ValueError(
@@ -348,8 +361,13 @@ def freeze_model_plan(project: Path, plan: dict[str, Any]) -> Path:
     if settings_errors:
         raise ValueError("Invalid project.json: " + "; ".join(settings_errors))
     copy_file = find_copy_file(project) or (project / "copy.txt")
-    lines = ["# 已冻结：模型选镜的时间点回写于此，之后按 rule 模式精确复现。",
-             "# 原始文案见 copy.original.txt。改时间直接改这里的区间。"]
+    has_subtitle = any(str(c.get("subtitle_text") or "").strip() for c in clips)
+    if has_subtitle:
+        lines = ["# 已冻结：模型选镜的时间点回写于此，之后按 rule 模式精确复现。",
+                 "# 原始文案见 copy.original.txt。改时间直接改这里的区间。"]
+    else:
+        lines = ["# 已冻结：模型选镜的时间点回写于此，之后按 rule 模式精确复现。",
+                 "# 本项目没有字幕文案（字幕可空）；改时间直接改这里的区间。"]
     for clip in clips[1:-1]:
         start, end = float(clip["start"]), float(clip["end"])
         speed = float(clip.get("speed") or 1.0)

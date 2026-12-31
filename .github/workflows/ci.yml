@@ -33,9 +33,36 @@ jobs:
           if missing:
               sys.exit(f"ffmpeg build missing required filters: {missing}")
           print("ffmpeg filters OK: zscale tonemap loudnorm ass")
+      - name: Verify test modules are discovered
+        shell: python
+        run: |
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          names = []
+          def walk(s):
+              for t in s:
+                  if isinstance(t, unittest.TestSuite):
+                      walk(t)
+                  else:
+                      names.append(t.id())
+          walk(suite)
+          required = ("test_units", "test_desktop", "test_smoke",
+                      "test_v2_safety", "test_bootstrap")
+          def module_of(test_id):
+              head = test_id.split(".", 1)[0]
+              return head[6:] if head.startswith("tests.") else head
+          found_modules = {module_of(n) for n in names}
+          missing = [m for m in required if m not in found_modules]
+          if missing:
+              raise SystemExit(f"test modules not discovered by unittest: {missing}")
+          print(f"discovered {len(names)} tests in {sorted(found_modules)}")
       - name: Unit tests
         run: python -m unittest discover -s tests -p "test_units.py" -v
       - name: Synthetic smoke test (no family footage needed)
         run: python -m unittest discover -s tests -p "test_smoke.py" -v
       - name: Desktop UI tests
         run: python -m unittest discover -s tests -p "test_desktop.py" -v
+      - name: Bootstrap tests
+        run: python -m unittest discover -s tests -p "test_bootstrap.py" -v
+      - name: V2 data safety tests
+        run: python -m unittest discover -s tests -p "test_v2_safety.py" -v

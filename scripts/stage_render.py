@@ -59,6 +59,7 @@ from fvs_common import (
     validate_project_settings,
     write_json,
 )
+from fvs_safety import compute_config_fingerprint
 
 RENDER_TIMEOUT_SEC = 900
 _KNOWN_ENCODERS = {"libx264", "h264_nvenc", "h264_qsv", "h264_amf", "libopenh264"}
@@ -122,13 +123,18 @@ def _resolve_encoder(project: Path, config_path: Path | None = None) -> str:
 
 
 def _build_fit_filter(width: int, height: int, fit: str,
-                      stream: dict[str, Any] | None = None) -> str:
+                      stream: dict[str, Any] | None = None,
+                      already_bt709: bool = False) -> str:
     stream = stream or {}
-    matrix_map = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601",
-                  "fcc": "fcc", "smpte240m": "smpte240m",
-                  "bt2020nc": "bt2020", "bt2020c": "bt2020"}
-    in_matrix = matrix_map.get(str(stream.get("color_space") or ""), "bt709")
-    in_range = "pc" if str(stream.get("color_range") or "") == "pc" else "tv"
+    if already_bt709:
+        in_matrix = "bt709"
+        in_range = "tv"
+    else:
+        matrix_map = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601",
+                      "fcc": "fcc", "smpte240m": "smpte240m",
+                      "bt2020nc": "bt2020", "bt2020c": "bt2020"}
+        in_matrix = matrix_map.get(str(stream.get("color_space") or ""), "bt709")
+        in_range = "pc" if str(stream.get("color_range") or "") == "pc" else "tv"
     scale_opts = (f"flags=lanczos:in_color_matrix={in_matrix}:in_range={in_range}"
                   ":out_color_matrix=bt709:out_range=tv")
     if fit == "blur-pad":
@@ -277,7 +283,10 @@ def _video_chain(fit: str, width: int, height: int, fps: int, speed: float,
         parts.append(color_prefix.rstrip(","))
     if fit != "blur-pad" and abs(speed - 1.0) > 1e-3:
         parts.append(f"setpts={1.0 / speed:.6f}*PTS")
-    parts.append(_build_fit_filter(width, height, fit, stream))
+    parts.append(_build_fit_filter(
+        width, height, fit, stream,
+        already_bt709=_is_hdr(stream or {}),
+    ))
     if fit == "blur-pad" and abs(speed - 1.0) > 1e-3:
         parts.append(f"setpts={1.0 / speed:.6f}*PTS")
     parts.append(f"fps={fps}")
@@ -795,6 +804,11 @@ def run_render(project: Path, config_path: Path | None = None) -> int:
             3,
         ),
     }
+    # V2 config fingerprint: binds this render to materials SHA-256, plan,
+    # copy/subtitles, grade, audio, output spec, export mode and render params.
+    fp = compute_config_fingerprint(project, cfg=cfg)
+    meta["config_fingerprint"] = fp["fingerprint"]
+    meta["config_fingerprint_components"] = fp["components"]
     write_json(dirs["work"] / "render_meta.json", meta)
     update_state(project, "RENDER", "PASSED", f"candidate={candidate_path.name}, clips={len(clips)}, muted={muted}")
     print(f"[RENDER] PASSED ({candidate_path}, size={candidate_path.stat().st_size} bytes, muted={muted})")

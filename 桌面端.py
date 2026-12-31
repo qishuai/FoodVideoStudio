@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -19,6 +21,8 @@ import subprocess
 import sys
 import secrets
 import threading
+import time
+import unicodedata
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -29,8 +33,28 @@ from typing import Any, Iterable, Sequence
 ROOT = Path(__file__).resolve().parent
 STATE_FILENAME = ".desktop_state.json"
 
+
+def _safety_module():
+    """Lazy import of scripts/fvs_safety.py (V2 material/fingerprint/delivery checks)."""
+    scripts_dir = ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import fvs_safety  # type: ignore
+
+    return fvs_safety
+
+
+def _quick_cut_module():
+    """Lazy import of scripts/quick_cut.py (一键快剪：拼接 + 调色 + 导出)."""
+    scripts_dir = ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import quick_cut  # type: ignore
+
+    return quick_cut
+
 PLATFORMS = ["小红书", "抖音", "快手", "B站", "YouTube"]
-DURATIONS = [15, 28, 45, 60, 75, 90, 120]  # 预设，可自定义 10-180
+DURATIONS = [15, 30, 45, 60, 75, 90, 120]  # 预设，可自定义 10-180
 
 AUDIO_LABELS = {"retain": "保留原声", "muted": "静音（删除音频流）"}
 EXPORT_LABELS = {
@@ -45,10 +69,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "audio_mode": "retain",
     "export_mode": "dual",
     "grade_preset": "off",
-    "target_duration_sec": 60,
+    "target_duration_sec": 30,
     "subtitle_enabled": True,
     "subtitle_size": "medium",
     "title_text": "",
+    "allow_skip_sources": False,
     "platforms": list(PLATFORMS),
 }
 
@@ -100,6 +125,8 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         out["subtitle_size"] = raw["subtitle_size"]
     if isinstance(raw.get("subtitle_enabled"), bool):
         out["subtitle_enabled"] = raw["subtitle_enabled"]
+    if isinstance(raw.get("allow_skip_sources"), bool):
+        out["allow_skip_sources"] = raw["allow_skip_sources"]
 
     duration = raw.get("target_duration_sec")
     if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
@@ -115,9 +142,10 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def build_project_json(dish: str, date_str: str, settings: dict[str, Any] | None) -> dict[str, Any]:
+def build_project_json(dish: str, date_str: str, settings: dict[str, Any] | None,
+                       quick_cut: bool = False) -> dict[str, Any]:
     s = normalize_settings(settings)
-    return {
+    data: dict[str, Any] = {
         "dish": dish.strip(),
         "date": date_str,
         "audio_mode": s["audio_mode"],
@@ -128,9 +156,16 @@ def build_project_json(dish: str, date_str: str, settings: dict[str, Any] | None
         "subtitle_enabled": s["subtitle_enabled"],
         "subtitle_size": s["subtitle_size"],
         "title_text": s["title_text"],
+        "allow_skip_sources": s["allow_skip_sources"],
         "platforms": s["platforms"],
         "allow_failed_media": [],
     }
+    # 快剪项目只写标记，不改其他字段：九阶段流水线读到它也不会误当成正式交付。
+    if quick_cut:
+        data["quick_cut"] = True
+        # 快剪不烧字幕：强制关掉，避免 project.json 留下自相矛盾的设置
+        data["subtitle_enabled"] = False
+    return data
 
 
 def copy_lines(copy_text: str | Iterable[str] | None) -> list[str]:
@@ -184,37 +219,67 @@ def build_instruction(
         export_text = "只 4K 母版：只交付 output/final_4k.mp4（2160×3840），不要降出 1080 版"
         deliver_text = "只交付 final_4k.mp4（2160×3840），不要额外生成 final.mp4"
 
-    if s["subtitle_enabled"]:
+    # copy_count=None 是「未知」（旧调用/测试），按有文案处理；0 才是明确不要字幕
+    no_copy = copy_count is not None and copy_count == 0
+    if no_copy:
+        subtitle_text = "无（copy.txt 没有文案，成片不带字幕）"
+    elif s["subtitle_enabled"]:
         subtitle_text = f"开，字号{SUBTITLE_SIZE_LABELS[s['subtitle_size']]}（subtitle_size={s['subtitle_size']}）"
     else:
         subtitle_text = "关（subtitle_enabled=false，不烧字幕，但 copy.txt 文案仍固定不可改）"
 
     platforms = s["platforms"]
     platforms_text = "、".join(platforms) if platforms else "（未勾选，先问我再定）"
-    copy_text = f"共 {copy_count} 句，" if copy_count else ""
     title_text = s["title_text"] or "（无，不加开头标题字）"
     cover_line = (
         "封面帧已截好：output/cover.jpg（首素材 1 秒处），发布时可用作封面。\n"
         if cover_exists else ""
     )
 
+    allow_skip = bool(s.get("allow_skip_sources"))
+    skip_text = (
+        "允许整条丢弃拍得不好的中间素材（allow_skip_sources=true），"
+        "但开头仍必须是第一个素材、结尾仍必须是最后一个素材、中间仍按编号顺序；"
+        if allow_skip else
+        "每条中间素材至少出现一次，不许漏剪；"
+    )
+    # 字幕可空：有文案才要求逐字对齐，没有文案就一个 subtitle_text 都不许写。
+    if not no_copy:
+        subtitle_guard = "字幕文案与 copy.txt 逐字一致且顺序相同"
+        evidence_text = (
+            "ANALYSIS 阶段要在 visual_analysis.json 里逐句写明每句文案对齐的是"
+            "哪个素材的什么动作、在第几秒，写不出依据就不要硬对齐。")
+    else:
+        subtitle_guard = "任何 clip 都不许写 subtitle_text（本项目不要字幕）"
+        evidence_text = (
+            "ANALYSIS 阶段要在 visual_analysis.json 里逐镜头写明看到了什么动作、"
+            "在第几秒，这是你选镜的依据；看不见的操作不要写。")
     if plan_mode == "rule":
         plan_text = (
             "选镜已冻结 plan_mode=rule：copy.txt 里已带每句文案的素材区间，"
             "按冻结区间精确复现，不要重新选镜、不要改区间；"
-            "每条中间素材至少出现一次不许漏剪。"
+            f"{skip_text}"
             f"成片总时长必须接近目标{duration_text}（±2 秒内）。模式不许你自己切换。"
         )
     else:
         plan_text = (
-            "选镜模式 plan_mode=model：你看抽帧把每句文案"
-            "对齐到动作发生的时间点，必须守护栏（开头=第一个素材、结尾=最后一个素材、"
-            "中间按编号顺序、每条中间素材至少出现一次不许漏剪、每段 0.8-3.5 秒、"
-            "字幕文案与 copy.txt 逐字一致且顺序相同）；成片总时长必须接近目标"
-            f"{duration_text}（±2 秒内），同一素材可以拆成多段凑时长；ANALYSIS 阶段"
-            "要在 visual_analysis.json 里逐句写明每句文案对齐的是哪个素材的什么动作、"
-            "在第几秒，写不出依据就不要硬对齐。"
+            "选镜模式 plan_mode=model：你看抽帧挑镜头，"
+            "必须守护栏（开头=第一个素材、结尾=最后一个素材、中间按编号顺序、"
+            f"{skip_text}每段 0.8-3.5 秒、{subtitle_guard}）；"
+            f"成片总时长必须接近目标{duration_text}（±2 秒内），"
+            f"同一素材可以拆成多段凑时长；{evidence_text}"
             "PLAN 通过后系统会自动把时间冻结回写 copy.txt 并切到 rule，模式不许你自己切换。"
+        )
+    if not no_copy:
+        copy_line = (
+            f"文案固定不可改：copy.txt {f'共 {copy_count} 句，' if copy_count else ''}一行一句，是用户写死的固定文案，"
+            f"模型不得改字、增删或自创字幕。{plan_text}\n"
+        )
+    else:
+        copy_line = (
+            "本项目不要字幕：copy.txt 没有文案，模型只按画面挑镜头，"
+            "edit_plan.json 里任何 clip 都不许写 subtitle_text（写了会被门禁判不合格）。"
+            f"{plan_text}\n"
         )
     return (
         f"请处理 FoodVideoStudio 项目：{path}\n"
@@ -226,8 +291,7 @@ def build_instruction(
         f"再运行 python scripts/doctor.py 确认环境，然后检查本项目的 project.json、"
         f"TASK.md、copy.txt 和 input/original/。\n"
         f"\n"
-        f"文案固定不可改：copy.txt {copy_text}一行一句，是用户写死的固定文案，"
-        f"模型不得改字、增删或自创字幕。{plan_text}\n"
+        f"{copy_line}"
         f"\n"
         f"本次设置（以 project.json 为准，不要自行更改）：\n"
         f"- 声音：{AUDIO_LABELS[s['audio_mode']]}（audio_mode={s['audio_mode']}）\n"
@@ -235,6 +299,7 @@ def build_instruction(
         f"- 调色：{GRADE_LABELS[s['grade_preset']]}（grade_preset={s['grade_preset']}）\n"
         f"- 目标时长：{duration_text}（target_duration_sec={duration}）\n"
         f"- 字幕：{subtitle_text}\n"
+        f"- 允许丢弃素材：{'是' if allow_skip else '否'}（allow_skip_sources={str(allow_skip).lower()}）\n"
         f"- 开头标题字：{title_text}\n"
         f"- 发布平台：{platforms_text}\n"
         f"{cover_line}"
@@ -431,19 +496,57 @@ def probe_summary(path: str | Path) -> str:
 
 
 def make_cover(first_media: Path, cover_path: Path, timeout: float = 30.0) -> bool:
-    """从首素材 1 秒处截封面帧；ffmpeg 不可用/失败返回 False，不抛异常。"""
+    """从首素材 1 秒处截封面帧；HDR 素材先 tone-map 转 SDR，避免封面发灰。"""
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         return False
     cover_path.parent.mkdir(parents=True, exist_ok=True)
+    vf_args: list[str] = []
+    ffprobe = find_tool("ffprobe")
+    if ffprobe:
+        try:
+            pr = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=color_transfer,color_primaries,color_space,color_range",
+                 "-of", "json", str(first_media)],
+                capture_output=True, text=True, timeout=10.0,
+            )
+            if pr.returncode == 0:
+                streams = (json.loads(pr.stdout or "{}").get("streams") or [])
+                vs = streams[0] if streams else {}
+                tr = str(vs.get("color_transfer") or "")
+                if tr in {"smpte2084", "arib-std-b67"}:
+                    prim = str(vs.get("color_primaries") or "bt2020")
+                    mat = str(vs.get("color_space") or "bt2020nc")
+                    if mat not in {"bt2020nc", "bt2020c", "bt709"}:
+                        mat = "bt2020nc"
+                    rng = "pc" if str(vs.get("color_range") or "") == "pc" else "tv"
+                    vf_args = [
+                        "-vf",
+                        f"zscale=pin={prim}:tin={tr}:min={mat}:rin={rng}"
+                        ":t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                        "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+                    ]
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            vf_args = []
     cmd = [
         ffmpeg, "-y", "-ss", "1", "-i", str(first_media),
-        "-frames:v", "1", "-q:v", "2", str(cover_path),
+        *vf_args, "-frames:v", "1", "-q:v", "2", str(cover_path),
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return False
+    # 若 HDR 滤镜不可用导致截帧失败，回退基础截帧，保证不丢封面
+    if vf_args and (res.returncode != 0 or not cover_path.is_file() or cover_path.stat().st_size == 0):
+        cmd_fb = [
+            ffmpeg, "-y", "-ss", "1", "-i", str(first_media),
+            "-frames:v", "1", "-q:v", "2", str(cover_path),
+        ]
+        try:
+            res = subprocess.run(cmd_fb, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
     if res.returncode != 0 or not cover_path.is_file() or cover_path.stat().st_size == 0:
         try:
             cover_path.unlink(missing_ok=True)
@@ -461,25 +564,31 @@ _OLD_PREFIX_RE = re.compile(r"^\d{1,3}(?:[\s_＿\-、]+|\.\s+)(?=\S)")
 
 
 def stripped_media_name(filename: str) -> str:
-    """去掉旧编号前缀：'03_素菜下锅.mp4' → '素菜下锅.mp4'。
+    """去掉旧编号前缀并规范化文件名：全角转半角、空格转下划线、合并重复下划线。
 
+    '03_素菜下锅.mp4' → '素菜下锅.mp4'；'01_01＿成品展示.mp4' → '成品展示.mp4'
+    （全角下划线 + 双编号都去掉）；'01＿成品 展示.mp4' → '成品_展示.mp4'。
     纯数字文件名（'01.mp4'）不是编号前缀，保留原名。
     """
-    name = Path(filename).name
+    raw = Path(filename).name
+    name = unicodedata.normalize("NFKC", raw)
     stripped = name
     # Loop: '01_01＿成品展示.mp4' carries two old prefixes, strip both so
     # renumbering yields '01_成品展示.mp4', never a double number.
     while True:
         nxt = _OLD_PREFIX_RE.sub("", stripped, count=1)
-        if nxt == stripped or not Path(nxt).stem.strip("._＿ "):
+        if nxt == stripped or not Path(nxt).stem.strip("._- "):
             break
         stripped = nxt
+    stem = Path(stripped).stem
+    cleaned_stem = re.sub(r"[\s\u3000]+", "_", stem.strip())
+    cleaned_stem = re.sub(r"_+", "_", cleaned_stem).strip("._- ")
     # 去掉后只剩扩展名、或扩展名被吃掉时保留原名，避免出现 '01_.mp4'
-    if not Path(stripped).stem.strip("._ "):
-        return name
-    if Path(name).suffix and Path(stripped).suffix != Path(name).suffix:
-        return name
-    return stripped
+    if not cleaned_stem:
+        return raw
+    if Path(raw).suffix and Path(stripped).suffix.lower() != Path(raw).suffix.lower():
+        return raw
+    return cleaned_stem + Path(stripped).suffix
 
 
 def validate_inputs(
@@ -488,7 +597,14 @@ def validate_inputs(
     pinyin: str,
     media_files: Sequence[str | Path],
     copy_text: str | Iterable[str] | None,
+    quick_cut: bool = False,
 ) -> list[str]:
+    """建项目输入校验。
+
+    字幕可空：copy.txt 可以不写（模型只按画面选镜，成片不带字幕）。
+    quick_cut=True 是「只拼接 + 调色」的一键快剪项目：素材 1 条起
+    （九阶段正式项目仍然要求 3 条）。
+    """
     errors: list[str] = []
     if not (dish or "").strip():
         errors.append("菜名不能为空")
@@ -499,14 +615,18 @@ def validate_inputs(
     err = pinyin_error(pinyin or "")
     if err:
         errors.append(err + "（文件夹名要用，手动填写）" if err == "请填写拼音" else err)
-    if len(media_files) < 3:
-        errors.append(f"素材至少要 3 个（开头成品 + 制作过程 + 结尾成品），现在 {len(media_files)} 个")
+    min_media = 1 if quick_cut else 3
+    if len(media_files) < min_media:
+        if quick_cut:
+            errors.append("快剪至少要 1 条素材，现在 0 条")
+        else:
+            errors.append(
+                f"素材至少要 3 个（开头成品 + 制作过程 + 结尾成品），现在 {len(media_files)} 个")
     else:
         missing = [str(m) for m in media_files if not Path(m).is_file()]
         if missing:
             errors.append("这些素材文件不存在：" + "、".join(Path(m).name for m in missing))
-    if not copy_lines(copy_text):
-        errors.append("文案不能为空（一行一句）")
+    # 字幕可空：copy.txt 不写文案也允许（模型只按画面选镜，成片不带字幕）。
     return errors
 
 
@@ -519,16 +639,20 @@ def generate_project(
     copy_text: str | Iterable[str] | None,
     settings: dict[str, Any] | None = None,
     make_cover_frame: bool = True,
+    quick_cut: bool = False,
 ) -> Path:
     """在 root/projects/日期_拼音 下生成完整项目，返回项目目录。
 
     校验失败抛 ValueError；目标已存在抛 FileExistsError（不覆盖）。
     先在临时目录组装再改名，失败不留半成品。封面帧失败不阻塞。
+    quick_cut=True 时不要求文案，copy.txt 只写说明注释（parse_copy 会跳过 # 行，
+    因此不会凭空造出字幕），project.json 记 quick_cut=true。
     """
     root = Path(root)
     dish = (dish or "").strip()
     date_str = (date_str or "").strip()
-    errors = validate_inputs(dish, date_str, pinyin, media_files, copy_text)
+    errors = validate_inputs(dish, date_str, pinyin, media_files, copy_text,
+                             quick_cut=quick_cut)
     if errors:
         raise ValueError("；".join(errors))
 
@@ -554,8 +678,18 @@ def generate_project(
             shutil.copy2(src, dest)
             copied.append(dest)
 
-        # 固定文案
-        (tmp_folder / "copy.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # 固定文案。字幕可空：没有文案时 copy.txt 留空即可（parse_copy 会跳过
+        # 空行，不会凭空造字幕）；只有快剪项目才写说明注释。
+        if lines:
+            copy_body = "\n".join(lines) + "\n"
+        elif quick_cut:
+            copy_body = (
+                "# 快剪项目（quick_cut）：只做拼接 + 调色 + 导出，没有字幕文案。\n"
+                "# 需要字幕时在桌面端取消勾选「只拼接 + 调色」重新建项目。\n"
+            )
+        else:
+            copy_body = ""
+        (tmp_folder / "copy.txt").write_text(copy_body, encoding="utf-8")
 
         # TASK.md：模板替换菜名/日期（模板缺失时用最小兜底文本）
         template = root / "templates" / "TASK.template.md"
@@ -574,7 +708,7 @@ def generate_project(
         (tmp_folder / "TASK.md").write_text(task, encoding="utf-8")
 
         # project.json：流水线直接读的结构化设置
-        project_json = build_project_json(dish, date_str, settings)
+        project_json = build_project_json(dish, date_str, settings, quick_cut=quick_cut)
         (tmp_folder / "project.json").write_text(
             json.dumps(project_json, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -588,6 +722,13 @@ def generate_project(
     except BaseException:
         shutil.rmtree(tmp_folder, ignore_errors=True)
         raise
+    # V2: material SHA-256 manifest + cross-project duplicate warning
+    # (warning only; never deletes or renames anything).
+    try:
+        _safety_module().build_material_manifest(folder, write=True,
+                                                 projects_dir=projects_dir)
+    except Exception:
+        pass
     return folder
 
 
@@ -617,14 +758,39 @@ def scan_projects(root: str | Path) -> list[dict[str, Any]]:
         dish = str(settings.get("dish") or "").strip() or entry.name
         date_str = str(settings.get("date") or "").strip()
         output_dir = entry / "output"
-        delivered = output_dir.is_dir() and any(output_dir.glob("final*.mp4"))
+        has_finals = output_dir.is_dir() and any(output_dir.glob("final*.mp4"))
+        # V2: projects that went through the pipeline (state/plan/delivery
+        # manifest present) must pass delivery validation: current config
+        # fingerprint, files exist, ffprobe-readable, spec matches, dual both.
+        has_pipeline_data = (
+            (entry / "work" / "state.json").is_file()
+            or (output_dir / "edit_plan.json").is_file()
+            or (output_dir / "delivery_manifest.json").is_file())
+        delivered = has_finals
+        status = "已交付" if delivered else "未完成"
+        delivery_reasons: list[str] = []
+        if has_finals and has_pipeline_data:
+            try:
+                # read_only: listing projects must never write into the project.
+                verdict = _safety_module().validate_delivery(entry, read_only=True)
+                delivered = bool(verdict.get("valid"))
+                if delivered:
+                    status = "已交付"
+                else:
+                    status = "成片已失效"
+                    delivery_reasons = list(verdict.get("reasons") or [])
+            except Exception as exc:  # 校验异常时宁可标失效也不误报已交付
+                delivered = False
+                status = "成片已失效"
+                delivery_reasons = [f"交付校验失败：{type(exc).__name__}: {exc}"]
         results.append({
             "path": entry,
             "folder": entry.name,
             "dish": dish,
             "date": date_str,
-            "status": "已交付" if delivered else "未完成",
+            "status": status,
             "delivered": delivered,
+            "delivery_reasons": delivery_reasons,
             "settings": settings,
         })
     return results
@@ -1084,6 +1250,7 @@ def project_detail(root: str | Path, folder: str) -> dict[str, Any]:
         "copy": "\n".join(extract_copy_texts(project)),
         "settings": normalize_settings(raw),
         "plan_mode": str(raw.get("plan_mode") or "model"),
+        "quick_cut": bool(raw.get("quick_cut")),
         "media": [{
             "existing": f.name, "name": f.name, "size": f.stat().st_size,
             "role": media_role(i, len(media_files)),
@@ -1275,10 +1442,10 @@ def save_project(root: str | Path, folder: str,
     root = Path(root)
     project = resolve_project_folder(root, folder)
     raw = _read_project_json(project)
+    settings_before = {k: raw.get(k) for k in DEFAULT_SETTINGS}
     settings = normalize_settings(payload.get("settings"))
     new_lines = copy_lines(str(payload.get("copy") or ""))
-    if not new_lines:
-        raise ValueError("文案不能为空（一行一句）")
+    # 字幕可空：允许把文案清空（= 不要字幕），不再强制至少一句。
     items = payload.get("media") or []
     if not isinstance(items, list) or len(items) < 3:
         raise ValueError(f"素材至少要 3 个（开头成品 + 制作过程 + 结尾成品），现在 {len(items) if isinstance(items, list) else 0} 个")
@@ -1351,12 +1518,39 @@ def save_project(root: str | Path, folder: str,
         json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     save_state({"settings": settings}, root)
 
+    # V2: any change (settings, copy, materials, subtitles) is judged by the
+    # ACTUAL config fingerprint — not only changed_settings. Validate on every
+    # save; if stale, back up state.json, mark DELIVER STALE and write
+    # STALE_WARNING.txt. Validation itself is read-only.
+    changed_settings = sorted(k for k in DEFAULT_SETTINGS
+                              if settings_before.get(k) != settings.get(k))
+    invalidated_delivery = False
+    try:
+        refreshed = _safety_module().refresh_delivery_state(
+            project, auditor="desktop-save")
+        invalidated_delivery = bool(refreshed and refreshed.get("invalidated"))
+    except Exception:
+        invalidated_delivery = False
+
+    # V2: material warnings (isolation warnings + cross-project duplicates;
+    # never deletes anything).
+    material_warnings: list[str] = []
+    try:
+        safety = _safety_module()
+        manifest_after = safety.build_material_manifest(project, write=True)
+        material_warnings = safety.manifest_warning_texts(manifest_after)
+    except Exception:
+        material_warnings = []
+
     detail = project_detail(root, project.name)
     return {
         "folder": str(project), "folder_name": project.name,
         "cover": detail["cover"], "detail": detail,
         "copy_changed": copy_changed, "media_changed": media_changed,
         "media_renamed": rename_map,
+        "changed_settings": changed_settings,
+        "invalidated_delivery": invalidated_delivery,
+        "material_warnings": material_warnings,
         "instruction": build_instruction(
             project, detail["dish"], settings,
             copy_count=len(new_lines), cover_exists=detail["cover"],
@@ -1364,6 +1558,101 @@ def save_project(root: str | Path, folder: str,
         "projects": _project_payload(root),
         "hidden_projects": _hidden_payload(root),
     }
+
+
+# ---------------------------------------------------------------------------
+# 一键快剪（scripts/quick_cut.py）：拼接 + 调色 + 导出，不走九阶段门禁。
+# 产物固定叫 output/quick_cut*.mp4，绝不冒充 final.mp4 / final_4k.mp4。
+# 渲染可能跑几分钟，所以放后台线程 + 前端轮询状态，不阻塞页面。
+# ---------------------------------------------------------------------------
+
+_QUICK_JOBS: dict[str, dict[str, Any]] = {}
+_QUICK_JOBS_LOCK = threading.Lock()
+_QUICK_JOB_KEEP = 20  # 只保留最近若干条任务记录，避免内存无限增长
+
+
+def _quick_job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    snap = {k: v for k, v in job.items() if k != "thread"}
+    if job.get("started_at"):
+        end = job.get("finished_at") or time.time()
+        snap["elapsed_sec"] = round(max(0.0, end - job["started_at"]), 1)
+    return snap
+
+
+def start_quick_cut(root: str | Path, folder: str, preset: str | None = None,
+                    mode: str | None = None, audio: str | None = None) -> dict[str, Any]:
+    """启动一次快剪后台任务，返回 {job_id, folder, state}。
+
+    同一项目同时只允许一个任务；参数非法直接抛 ValueError（不建任务）。
+    """
+    project = resolve_project_folder(root, folder)
+    if preset not in (None, "", "off", "food", "light"):
+        raise ValueError(f"调色预设不对：{preset!r}")
+    if mode not in (None, "", "auto", "1080", "4k", "dual"):
+        raise ValueError(f"导出模式不对：{mode!r}")
+    if audio not in (None, "", "retain", "muted"):
+        raise ValueError(f"声音模式不对：{audio!r}")
+
+    with _QUICK_JOBS_LOCK:
+        for job in _QUICK_JOBS.values():
+            if job["folder"] == project.name and job["state"] == "running":
+                raise ValueError(f"「{project.name}」正在快剪中，等它跑完再试")
+        job_id = secrets.token_urlsafe(12)
+        job: dict[str, Any] = {
+            "id": job_id, "folder": project.name, "state": "running",
+            "message": "正在拼接与调色…", "out_path": "", "size_bytes": 0,
+            "started_at": time.time(), "finished_at": None, "thread": None,
+        }
+        _QUICK_JOBS[job_id] = job
+        # 只保留最近的记录，丢掉早已结束的老任务
+        if len(_QUICK_JOBS) > _QUICK_JOB_KEEP:
+            for old_id in [j["id"] for j in sorted(
+                    _QUICK_JOBS.values(), key=lambda j: j["started_at"])
+                    if j["state"] != "running"][:-_QUICK_JOB_KEEP]:
+                _QUICK_JOBS.pop(old_id, None)
+
+        def runner() -> None:
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    rc = _quick_cut_module().run_quick_cut(
+                        project, preset=preset or None, mode=mode or None,
+                        audio_mode_override=audio or None)
+                out_dir = project / "output"
+                produced = sorted(
+                    (p for p in out_dir.glob("quick_cut*.mp4") if p.is_file()),
+                    key=lambda p: p.stat().st_mtime, reverse=True)
+                with _QUICK_JOBS_LOCK:
+                    job["finished_at"] = time.time()
+                    if rc == 0 and produced:
+                        job["state"] = "done"
+                        job["out_path"] = str(produced[0])
+                        job["size_bytes"] = produced[0].stat().st_size
+                        job["message"] = f"完成：{produced[0].name}"
+                    else:
+                        job["state"] = "failed"
+                        tail = (buf.getvalue() or "").strip().splitlines()[-6:]
+                        job["message"] = "快剪失败：" + (" / ".join(tail) or f"退出码 {rc}")
+            except Exception as exc:  # 后台线程不能把异常吞掉
+                with _QUICK_JOBS_LOCK:
+                    job["finished_at"] = time.time()
+                    job["state"] = "failed"
+                    job["message"] = f"快剪出错：{type(exc).__name__}: {exc}"
+
+        thread = threading.Thread(target=runner, name=f"fvs-quick-{job_id}",
+                                  daemon=True)
+        job["thread"] = thread
+        thread.start()
+        return _quick_job_snapshot(job)
+
+
+def quick_cut_status(root: str | Path, job_id: str) -> dict[str, Any]:
+    """查快剪任务状态；job_id 不存在抛 ValueError。"""
+    with _QUICK_JOBS_LOCK:
+        job = _QUICK_JOBS.get(str(job_id or ""))
+        if job is None:
+            raise ValueError("快剪任务不存在或已过期，请重新开始")
+        return _quick_job_snapshot(job)
 
 
 def handle_api(root: Path, action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1387,7 +1676,11 @@ def handle_api(root: Path, action: str, payload: dict[str, Any]) -> dict[str, An
         save_state({"settings": normalize_settings(payload.get("settings"))}, root)
         return {"ok": True}
     if action == "generate":
+        quick_cut = bool(payload.get("quick_cut"))
         settings = normalize_settings(payload.get("settings"))
+        if quick_cut:
+            # 快剪不烧字幕：强制关掉，避免 project.json 留下自相矛盾的设置
+            settings["subtitle_enabled"] = False
         upload_ids = [str(m) for m in payload.get("media") or []]
         if len(set(upload_ids)) != len(upload_ids):
             raise ValueError("素材重复添加了")
@@ -1395,19 +1688,37 @@ def handle_api(root: Path, action: str, payload: dict[str, Any]) -> dict[str, An
         folder = generate_project(
             root, str(payload.get("dish") or ""), str(payload.get("date") or ""),
             str(payload.get("pinyin") or ""), media,
-            str(payload.get("copy") or ""), settings)
+            str(payload.get("copy") or ""), settings, quick_cut=quick_cut)
         discard_uploads(root, upload_ids)  # 成功才清理临时，失败保留可重试
         save_state({"settings": settings}, root)
         cover = (folder / "output" / "cover.jpg").is_file()
+        material_warnings: list[str] = []
+        try:
+            safety = _safety_module()
+            manifest = safety.build_material_manifest(folder, write=True)
+            material_warnings = safety.manifest_warning_texts(manifest)
+        except Exception:
+            material_warnings = []
         return {
             "folder": str(folder), "folder_name": folder.name, "cover": cover,
-            "instruction": build_instruction(
+            "quick_cut": quick_cut,
+            # 快剪项目不需要 WorkBuddy 指令：桌面端直接出片
+            "instruction": "" if quick_cut else build_instruction(
                 folder, str(payload.get("dish") or "").strip(), settings,
-                copy_count=len(copy_lines(str(payload.get("copy") or ""))) or None,
+                copy_count=len(copy_lines(str(payload.get("copy") or ""))),
                 cover_exists=cover),
+            "material_warnings": material_warnings,
             "projects": _project_payload(root),
             "hidden_projects": _hidden_payload(root),
         }
+    if action == "quick_cut":
+        return start_quick_cut(
+            root, str(payload.get("folder") or ""),
+            preset=str(payload.get("preset") or "") or None,
+            mode=str(payload.get("mode") or "") or None,
+            audio=str(payload.get("audio") or "") or None)
+    if action == "quick_cut_status":
+        return quick_cut_status(root, str(payload.get("job_id") or ""))
     if action == "hardware":
         return detect_hardware()
     if action == "hide_project":
@@ -1505,10 +1816,13 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <div style="text-align:right"><button id="clearMediaBtn" onclick="clearMedia()" style="display:none">清空素材</button></div>
 <div class="field-err" id="mediaErr">请添加至少 3 条素材</div></div>
 
-<div class="card" id="cardCopy"><h2><span class="badge" id="badge3">3</span>文案 <span class="req">*</span><span style="font-size:13px;color:#a08b6d;font-weight:normal">一行一句，固定不可改</span></h2>
-<textarea id="copy" placeholder="示例（照这样一行一句写）：&#10;五花肉切大块，冷水下锅焯水&#10;冰糖小火炒出枣红色&#10;下肉翻炒上色"></textarea>
+<div class="card" id="cardCopy"><h2><span class="badge" id="badge3">3</span>文案 <span style="font-size:13px;color:#a08b6d;font-weight:normal" id="copySub">一行一句，固定不可改；留空 = 不要字幕</span></h2>
+<div style="margin-bottom:10px"><label class="chk"><input type="checkbox" id="quickMode" onchange="onQuickMode()"> <b>只拼接 + 调色（一键快剪，不用 AI 选镜）</b></label>
+<div class="hint" id="quickHint" style="margin-top:4px">勾上后不需要文案，生成项目后直接在本机出片（output/quick_cut.mp4），不用再粘贴指令给 WorkBuddy。素材会整条拼接，不做裁剪。</div></div>
+<div id="copyBody">
+<textarea id="copy" placeholder="留空就是不要字幕（AI 只按画面挑镜头）。要字幕就一行一句写：&#10;五花肉切大块，冷水下锅焯水&#10;冰糖小火炒出枣红色&#10;下肉翻炒上色"></textarea>
 <div class="hint" id="copyHint"></div>
-<div class="field-err" id="copyErr">请填写文案（一行一句）</div></div>
+<div class="field-err" id="copyErr">请填写文案（一行一句）</div></div></div>
 
 <div class="card"><h2><span class="badge">4</span>设置<span style="font-size:13px;color:#a08b6d;font-weight:normal">都有默认值，不改也能直接生成</span></h2><div class="row">
 <div><label>声音</label><select id="audio_mode"></select></div>
@@ -1519,6 +1833,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <div><label class="chk"><input type="checkbox" id="subtitle_enabled"> 烧录字幕</label>
 <select id="subtitle_size" style="width:90px;display:inline-block"></select></div>
 <div><label>开头标题字（可空）</label><input type="text" id="title_text" placeholder="如：红烧肉"></div></div>
+<div style="margin-top:12px"><label class="chk"><input type="checkbox" id="allow_skip_sources"> <b>允许 AI 整条丢弃不用的素材</b></label>
+<div class="hint" style="margin-top:4px">默认每条中间素材都必须至少出现一次。勾上后 AI 可以把拍得不好的整条扔掉——想「只挑需要的」就勾上。</div></div>
 <div style="margin-top:12px"><label>发布平台</label><div id="platforms"></div></div></div>
 
 <button class="primary" id="generateBtn" onclick="generate()" disabled>生成项目 + WorkBuddy 指令</button>
@@ -1526,10 +1842,17 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <div class="err" id="error"></div>
 <div class="card" id="result"><h2 id="resultTitle">✅ 项目已生成</h2>
 <div class="hint" id="resultInfo"></div>
+<div id="quickBox" style="display:none">
+<div class="hint" id="quickStatus" style="font-size:14px;color:#5b3a1a;margin:8px 0"></div>
+<div class="row" style="margin-top:10px"><button id="quickOpenBtn" onclick="openOutput()" disabled>打开成片文件夹</button>
+<button onclick="quickRetry()">重新快剪</button></div>
+<div class="hint">快剪成片叫 quick_cut.mp4（4K 素材会出 quick_cut_4k.mp4），可以直接上传；它不走九阶段质检，也不叫 final.mp4。</div>
+</div>
+<div id="instrBox">
 <textarea id="instruction" readonly></textarea>
 <div class="row" style="margin-top:10px"><button onclick="copyInstruction()">📋 一键复制指令</button>
 <button onclick="openOutput()">打开成片文件夹</button></div>
-<div class="hint">把指令粘贴到 WorkBuddy 即可开跑。模型建议：验收期 DeepSeek-V4.1-flash 全程，日常跑量 Hy4.1-flash 全程，中途不要切换。</div></div>
+<div class="hint">把指令粘贴到 WorkBuddy 即可开跑。模型建议：验收期 DeepSeek-V4.1-flash 全程，日常跑量 Hy4.1-flash 全程，中途不要切换。</div></div></div>
 </div></div>
 <script>
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
@@ -1553,6 +1876,7 @@ function applySettings(st) {
   $("grade_preset").value = st.grade_preset; $("subtitle_size").value = st.subtitle_size;
   $("target_duration_sec").value = String(st.target_duration_sec);
   $("subtitle_enabled").checked = st.subtitle_enabled;
+  $("allow_skip_sources").checked = !!st.allow_skip_sources;
   $("title_text").value = st.title_text || "";
   document.querySelectorAll(".plat").forEach(c => c.checked = st.platforms.includes(c.value));
 }
@@ -1568,6 +1892,7 @@ async function init() {
     `<option value="${d}">`).join("");
   $("target_duration_sec").value = s.settings.target_duration_sec;
   $("subtitle_enabled").checked = s.settings.subtitle_enabled;
+  $("allow_skip_sources").checked = !!s.settings.allow_skip_sources;
   $("title_text").value = s.settings.title_text || "";
   $("platforms").innerHTML = s.platforms.map(p =>
     `<label class="chk"><input type="checkbox" class="plat" value="${p}"
@@ -1581,9 +1906,11 @@ function renderProjects(list) {
     <div class="proj" onclick="loadProject('${escJs(p.folder)}')" title="点击恢复到表单编辑">
     <b>${escHtml(p.dish)}</b> <span class="tag ${p.status==="已交付"?"ok":"wait"}">${p.status}</span>
     <div class="hint">${escHtml(p.folder)}</div>
+    ${(p.delivery_reasons && p.delivery_reasons.length) ? '<div class="hint" style="color:#c92a2a">⚠ ' + escHtml(p.delivery_reasons[0]) + (p.delivery_reasons.length > 1 ? " 等 " + p.delivery_reasons.length + " 项" : "") + '</div>' : ""}
     <div style="display:flex;justify-content:space-between;margin-top:7px">
     <button style="margin:0" onclick="event.stopPropagation();openProj('${escJs(p.folder)}')">打开成片文件夹</button>
-    <button style="margin:0" onclick="event.stopPropagation();hideProject('${escJs(p.folder)}')">移除展示</button></div></div>`).join("")
+    <button style="margin:0" onclick="event.stopPropagation();hideProject('${escJs(p.folder)}')">移除展示</button></div>
+    <button style="margin:7px 0 0;width:100%" onclick="event.stopPropagation();quickCutProject('${escJs(p.folder)}')">⚡ 快剪（拼接 + 调色出片）</button></div>`).join("")
     : '<div class="hint">暂无项目</div>';
 }
 let projectList = [], hiddenList = [], hiddenOpen = false;
@@ -1640,6 +1967,9 @@ async function loadProject(folder) {
     touched = {dish:false, pinyin:false, media:false, copy:false};
     $("pageTitle").textContent = "🍳 编辑：" + d.dish;
     $("generateBtn").textContent = "保存修改并生成指令";
+    // 已有项目不走「新建快剪」：重跑快剪用左侧项目上的「⚡ 快剪」按钮
+    $("quickMode").checked = false; $("quickMode").disabled = true;
+    onQuickMode();
     $("newBtn").style.display = "inline-block";
     $("result").style.display = "none"; $("error").textContent = "";
     updatePreview(); renderMedia();
@@ -1657,6 +1987,8 @@ async function newProject() {
   touched = {dish:false, pinyin:false, media:false, copy:false};
   $("pageTitle").textContent = "🍳 FoodVideoStudio 新建菜品";
   $("generateBtn").textContent = "生成项目 + WorkBuddy 指令";
+  $("quickMode").disabled = false;
+  onQuickMode();
   $("newBtn").style.display = "none";
   $("result").style.display = "none"; $("error").textContent = "";
   updatePreview(); renderMedia();
@@ -1678,12 +2010,30 @@ function updatePreview() {
       "_" + ($("pinyin").value || "拼音") + "，素材自动复制进去";
 }
 function copyCount(){ return $("copy").value.split(/\n/).filter(x=>x.trim()).length; }
+function isQuick(){ return $("quickMode").checked; }
+function onQuickMode() {
+  const q = isQuick();
+  $("copyBody").style.display = q ? "none" : "";
+  $("copySub").textContent = q ? "快剪模式：不需要文案" : "一行一句，固定不可改；留空 = 不要字幕";
+  $("mediaErr").textContent = q ? "请添加至少 1 条素材" : "请添加至少 3 条素材";
+  if (q) $("subtitle_enabled").checked = false;
+  $("subtitle_enabled").disabled = q;
+  $("subtitle_size").disabled = q;
+  $("title_text").disabled = q;
+  $("target_duration_sec").disabled = q;
+  $("allow_skip_sources").disabled = q;
+  touched.copy = false;
+  validate();
+}
 function validate() {
   const dishOk = !!$("dish").value.trim();
   const py = $("pinyin").value.trim();
   const pinyinOk = /^[a-z0-9_]+$/.test(py) && /[a-z0-9]/.test(py);
-  const mediaOk = media.length >= 3 && media.every(m=>(m.id||m.existing) && !m.uploading && !m.error);
-  const copyOk = copyCount() >= 1;
+  const quick = isQuick();
+  const minMedia = quick ? 1 : 3;
+  const mediaOk = media.length >= minMedia && media.every(m=>(m.id||m.existing) && !m.uploading && !m.error);
+  // 字幕可空：文案留空是允许的（= 不要字幕），不再算缺项
+  const copyOk = true;
   const show = (card, err, ok, isTouched) => {
     const bad = !ok && isTouched;
     $(card).classList.toggle("invalid", bad);
@@ -1703,7 +2053,11 @@ function validate() {
   badge("badge1", dishOk && pinyinOk, 1); badge("badge2", mediaOk, 2); badge("badge3", copyOk, 3);
   const allOk = dishOk && pinyinOk && mediaOk && copyOk;
   $("generateBtn").disabled = !allOk;
-  const missing = [!dishOk&&"菜名", !py&&"拼音", (py&&!pinyinOk)&&"拼音格式（小写字母/数字/下划线）", !mediaOk&&"至少3条素材", !copyOk&&"文案"].filter(Boolean);
+  if (!editingFolder) {
+    $("generateBtn").textContent = quick ? "生成项目 + 一键快剪" : "生成项目 + WorkBuddy 指令";
+  }
+  const missing = [!dishOk&&"菜名", !py&&"拼音", (py&&!pinyinOk)&&"拼音格式（小写字母/数字/下划线）",
+    !mediaOk&&(quick?"至少1条素材":"至少3条素材"), !copyOk&&"文案"].filter(Boolean);
   $("genHint").textContent = allOk ? "" : "还差：" + missing.join("、");
   return allOk;
 }
@@ -1789,8 +2143,10 @@ $("copy").addEventListener("input", () => { touched.copy = true; updateCopyHint(
 function updateCopyHint() {
   const n = copyCount();
   const mid = Math.max(media.length - 2, 0);
-  $("copyHint").textContent = `文案 ${n} 句，中间制作素材 ${mid} 个` +
-    (media.length>=3 && n!==mid ? "（不一致也可以，生成时会弹窗确认；模型按动作对齐）" : "");
+  $("copyHint").textContent = n === 0
+    ? "没写文案 = 成片不要字幕，AI 只按画面挑镜头"
+    : `文案 ${n} 句，中间制作素材 ${mid} 个` +
+      (media.length>=3 && n!==mid ? "（不一致也可以，生成时会弹窗确认；模型按动作对齐）" : "");
 }
 $("target_duration_sec").addEventListener("change", () => {
   const el = $("target_duration_sec");
@@ -1804,13 +2160,15 @@ function settings() { return {
   grade_preset: $("grade_preset").value,
   target_duration_sec: Number($("target_duration_sec").value),
   subtitle_enabled: $("subtitle_enabled").checked,
+  allow_skip_sources: $("allow_skip_sources").checked,
   subtitle_size: $("subtitle_size").value, title_text: $("title_text").value,
   platforms: [...document.querySelectorAll(".plat:checked")].map(c=>c.value) }; }
 async function generate() {
   touched = {dish:true, pinyin:true, media:true, copy:true};
   if (!validate()) return;
+  const quick = isQuick();
   const nCopy = copyCount(), nMid = Math.max(media.length - 2, 0);
-  if (nCopy !== nMid && !confirm(
+  if (!quick && nCopy > 0 && nCopy !== nMid && !confirm(
       `文案 ${nCopy} 句，中间制作素材 ${nMid} 个，句数和素材数不一致。\n` +
       "不一致也可以生成：模型会按动作把文案对齐到素材，同一素材可拆多段，" +
       "没有文案的素材会无字幕出现。\n确定继续生成吗？")) return;
@@ -1832,23 +2190,85 @@ async function generate() {
       $("resultInfo").textContent = "项目目录：" + r.folder +
         (r.copy_changed || r.media_changed ? "（文案/素材已变更，需重新选镜）" : "（未改文案/素材，冻结状态保留）");
       $("instruction").value = r.instruction;
+      if (r.material_warnings && r.material_warnings.length) {
+        $("error").textContent = "⚠ 素材提醒：" + r.material_warnings.join("；");
+      }
+      if (r.invalidated_delivery) {
+        $("resultInfo").textContent += "（设置已变更，旧成片已标记失效，需重跑流水线）";
+      }
       renderProjects(r.projects); renderHidden(r.hidden_projects); renderMedia();
       $("result").scrollIntoView({behavior:"smooth"});
       return;
     }
     const r = await api("generate", {dish:$("dish").value, date:$("date").value,
       pinyin:$("pinyin").value, media:media.map(m=>m.id),
-      copy:$("copy").value, settings:settings()});
+      copy: quick ? "" : $("copy").value, settings:settings(), quick_cut: quick});
     lastFolder = r.folder_name;
     $("result").style.display = "block";
-    $("resultTitle").textContent = "✅ 项目已生成";
+    $("resultTitle").textContent = quick ? "⚡ 快剪项目已生成" : "✅ 项目已生成";
     $("resultInfo").textContent = "项目目录：" + r.folder +
       (r.cover ? "（封面帧 output/cover.jpg 已截好）" : "");
-    $("instruction").value = r.instruction;
+    $("instruction").value = r.instruction || "";
+    if (r.material_warnings && r.material_warnings.length) {
+      $("error").textContent = "⚠ 素材提醒：" + r.material_warnings.join("；");
+    }
     renderProjects(r.projects); renderHidden(r.hidden_projects);
     media = []; renderMedia();
+    if (quick) {
+      showQuickPanel(r.folder_name);
+      await startQuick(r.folder_name);
+    } else {
+      $("quickBox").style.display = "none";
+      $("instrBox").style.display = "block";
+    }
     $("result").scrollIntoView({behavior:"smooth"});
   } catch(e) { $("error").textContent = "⚠ " + e.message; }
+}
+let quickJob = "", quickTimer = null, quickFolder = "";
+function showQuickPanel(folder) {
+  quickFolder = folder; lastFolder = folder;
+  $("result").style.display = "block";
+  $("quickBox").style.display = "block";
+  $("instrBox").style.display = "none";
+  $("quickOpenBtn").disabled = true;
+  $("quickStatus").textContent = "⏳ 正在启动快剪…";
+}
+async function startQuick(folder) {
+  try {
+    const r = await api("quick_cut", {folder});
+    quickJob = r.id;
+    pollQuick();
+  } catch(e) { $("quickStatus").textContent = "❌ " + e.message; }
+}
+function pollQuick() {
+  clearTimeout(quickTimer);
+  quickTimer = setTimeout(async () => {
+    try {
+      const s = await api("quick_cut_status", {job_id: quickJob});
+      renderQuick(s);
+      if (s.state === "running") pollQuick();
+    } catch(e) { $("quickStatus").textContent = "❌ " + e.message; }
+  }, 1500);
+}
+function renderQuick(s) {
+  const el = $("quickStatus");
+  if (s.state === "running") {
+    el.textContent = "⏳ " + s.message + "（已用 " + (s.elapsed_sec || 0) + " 秒，素材多或 4K 会久一点）";
+  } else if (s.state === "done") {
+    el.textContent = "✅ " + s.message + "（" + fmtSize(s.size_bytes) + "，用时 " + s.elapsed_sec + " 秒）";
+    $("quickOpenBtn").disabled = false;
+  } else {
+    el.textContent = "❌ " + s.message;
+  }
+}
+function quickRetry() { if (quickFolder) { showQuickPanel(quickFolder); startQuick(quickFolder); } }
+async function quickCutProject(folder) {
+  $("error").textContent = "";
+  showQuickPanel(folder);
+  $("resultTitle").textContent = "⚡ 快剪：" + folder;
+  $("resultInfo").textContent = "按项目 project.json 的设置拼接 + 调色 + 导出";
+  $("result").scrollIntoView({behavior:"smooth"});
+  await startQuick(folder);
 }
 async function copyInstruction() {
   try { await navigator.clipboard.writeText($("instruction").value);

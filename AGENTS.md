@@ -11,7 +11,9 @@
 - 不要将家庭素材上传到未获授权的外部服务。若工具或模型需要上传，先停止并请求明确许可。
 
 ## 3. 字幕证据规则（强制）
-**默认走 copy.txt 固定文案流程**：字幕文案由用户写在项目 `copy.txt`（一行一条），
+**字幕可空**：项目 `copy.txt` 可以没有文案行，此时成片不带字幕，模型只按画面选镜，
+`edit_plan.json` 里任何 clip 都不得写 `subtitle_text`（写了会被 PLAN 门禁判不合格）。
+**有文案时走 copy.txt 固定文案流程**：字幕文案由用户写在项目 `copy.txt`（一行一条），
 模型只负责把每句对齐到动作时间点（model 选镜）或按冻结区间复现（rule），不得改字、增删或自创。
 代码据此自动生成 USER 证据。ASR 仅在没有 copy.txt 且用户明确要求时才做（见 §4）；
 有 copy.txt 时不得绕开它自行 ASR 或创作字幕。
@@ -33,9 +35,11 @@
 
 ## 4. 字幕生成流程
 **优先级：copy.txt 固定文案 > ASR/VISUAL 生成。**
+- copy.txt 没有文案行（字幕可空）：成片不带字幕，模型只按画面选镜，计划里不得出现
+  `subtitle_text`；SUBTITLES 阶段会写空 SRT 并 PASSED。不要因为缺文案就停下问用户。
 - 有 copy.txt（默认）：文案以 copy.txt 为准，字幕绑在镜头上、时间由镜头时间轴自动生成
   （plan-bound）；model 选镜时把每句对齐到动作时间点，PLAN 通过后区间冻结回写 copy.txt。
-  模型不得改文案；copy.txt 缺失就停下问用户，不要自创。
+  模型不得改文案；有文案时不得自创。
 - 无 copy.txt 且用户明确要求 ASR/视觉生成时，才走下面流程：
 1. 先判断是否存在可用人声；音乐、锅声、环境声不能当成口播。
 2. 有口播时，先做 ASR 原始转写，保留原文，不直接润色覆盖。
@@ -56,15 +60,18 @@
 - 选镜双模式，由 project.json 的 plan_mode 决定，默认 model（rule 从头顺序切对不准动作时间线）：
   rule=固定规则生成，模型不参与选镜；model=模型看抽帧选镜，但只能在护栏内选
   （开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每条中间素材至少出现一次不许漏剪、
-  每段0.8-3.5秒、speed 0.5-2.0、subtitle_text 必须与 copy.txt 文案逐字一致且顺序相同、
+  每段0.8-3.5秒、speed 0.5-2.0、有文案时 subtitle_text 必须与 copy.txt 逐字一致且顺序相同、
+  无文案时任何 clip 不得写 subtitle_text、
   总时长在 target_duration_sec ±2 秒内，同一素材可拆多段凑时长），PLAN 阶段代码强制校验，越界直接 FAILED。
-  ANALYSIS 必须在 visual_analysis.json 逐句写明每句文案对齐的素材、动作与秒数依据。
+  **`project.json` 的 `allow_skip_sources=true` 时放开「每条中间素材至少出现一次」**，
+  允许模型整条丢弃拍得不好的中间素材；开头/结尾/编号顺序仍强制。默认 false。
+  ANALYSIS 必须在 visual_analysis.json 逐镜头写明看到的动作与秒数依据（有文案时还要逐句写明对齐依据）。
   model 模式 PLAN 通过后代码自动把选定区间回写 copy.txt 并切到 rule 冻结复现（原稿存 copy.original.txt）。
   模式只能由用户在 project.json 改，模型不得自己切换模式（冻结自动切换除外）。
 - rule 模式下选镜与文案是固定规则，不是模型创作：素材按文件名编号排序，第一个素材=开头成品、最后一个=结尾成品、中间按编号顺序；
   文案由用户写在项目 `copy.txt`（一行一条，可绑定素材和精确时间），`scripts/generate_plan.py` 按规则生成 edit_plan，
   字幕绑在镜头上自动算时间。rule 模式下模型不得改文案、不得增删镜头、不得临场决定顺序和时长；
-  model 模式下模型只能在上述护栏内选镜，同样不得改文案。copy.txt 缺失就停下问用户。
+  model 模式下模型只能在上述护栏内选镜，同样不得改文案。copy.txt 没有文案行是允许的（字幕可空）。
 - 色彩：输出固定 SDR BT.709 limited range 并写色彩标签；HDR/BT.2020 素材（小米 4K HDR）用 zscale+tonemap 转 SDR，
   ffmpeg 缺 zscale 时渲染直接失败报错，禁止输出发灰成片。旋转信息显式 transpose 处理。
 - 音量：retain 模式每段 loudnorm 到 -16 LUFS / 真峰值 -1.5dB，QC 检查峰值。
@@ -97,4 +104,4 @@
 - `output/validation_report.json`
 同时保留 `work/subtitle_evidence.json`、素材清单、分析结果和执行日志。
 
-- 桌面端（`桌面端.py`/`启动桌面端.bat`）只做准备阶段：建项目、编号素材、写 copy.txt/project.json、生成指令；不得绕过流水线门禁。project.json 的 export_mode/grade_preset/subtitle_enabled/subtitle_size/title_text/platforms 为用户设置，模型不得自行更改。
+- 桌面端（`桌面端.py`/`启动桌面端.bat`）只做准备阶段：建项目、编号素材、写 copy.txt/project.json、生成指令；不得绕过流水线门禁。project.json 的 export_mode/grade_preset/subtitle_enabled/subtitle_size/title_text/allow_skip_sources/platforms 为用户设置，模型不得自行更改。

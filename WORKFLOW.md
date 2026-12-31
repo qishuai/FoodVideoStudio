@@ -24,8 +24,8 @@
 - `model`（默认）：不可跳过。模型逐个素材分析可见内容、动作、食材、镜头质量、制作顺序，
   把 copy.txt 每句文案对齐到动作发生的时间点，并在 visual_analysis.json 逐句写明
   对齐的素材、动作与秒数依据。音频存在时，先区分人声与环境声。
-- `rule`：copy.txt 存在时跳过视觉分析（pipeline 直接 PASSED 并注明）；
-  无 copy.txt 时 ANALYSIS/PLAN 直接 BLOCKED，提示补 copy.txt 或切换 plan_mode=model。
+- `rule`：跳过视觉分析（pipeline 直接 PASSED 并注明）；无 copy.txt 时走「中间素材等分」，同样确定性。
+- 字幕可空：copy.txt 没有文案行时 model 模式不再 BLOCKED，模型只按画面选镜，计划里不得出现 subtitle_text。
 产物：`work/visual_analysis.json`、`work/audio_analysis.json`（如适用）。
 门禁：事实、推断和未知项分开记录；`visual_analysis.json` 必须有逐镜头 source+description，pipeline 做内容校验。
 
@@ -37,9 +37,9 @@
   同一素材可拆多段凑时长）。
   没有 edit_plan 时 PLAN 直接 BLOCKED，不会自动生成。校验通过后代码自动把选定区间
   回写 copy.txt（原稿存 copy.original.txt）并把 plan_mode 切为 rule 冻结复现。
-- `rule`：copy.txt 已带精确区间时，PLAN 阶段自动用 generate_plan.py 按固定规则生成计划
-  （编号排序、首尾成品、中间顺序、字幕绑镜头），模型不参与选镜。
-  没有 copy.txt 又没有 edit_plan 就 BLOCKED，模型不得自创文案。
+- `rule`：PLAN 阶段自动用 generate_plan.py 按固定规则生成计划
+  （编号排序、首尾成品、中间顺序、字幕绑镜头），模型不参与选镜；无 copy.txt 时走中间素材等分。
+  模型不得自创文案：计划带 subtitle_text 却没有 copy.txt 仍然 BLOCKED。
 产物：`output/edit_plan.json`（`work/edit_plan.draft.json` 只是草稿，流水线既不采用也不自动提升，必须显式确认为正式计划）。
 门禁：顺序与素材证据一致；没有证据的步骤不得补写；edit_plan 必须通过结构校验（源文件在 input/original 内、时间范围、speed/fit/转场/调色范围、输出参数），model 模式另加护栏校验。
 
@@ -64,6 +64,9 @@ QC 先生成 work/qc_frames/；查看画面后写 work/visual_qc_review.json 签
 最终核对交付文件清单。没有全部必需文件或 QC 未通过，不得报告完成。
 
 ## 环境与维护
+- V2 数据安全：MEDIA 阶段生成 `work/materials_manifest.json`（素材 SHA-256、规范化名称、跨项目重复素材警告；素材链接指向项目外时 MEDIA 直接 FAILED）。RENDER 把 **配置指纹**（素材 SHA-256、剪辑计划、文案/字幕、调色、音频、分辨率、帧率、导出模式、渲染参数、配置）写入 `work/render_meta.json`；QC 校验指纹新鲜度；DELIVER 发布后写 `output/delivery_manifest.json` 并自检。
+- 交付有效性判定（`python scripts/pipeline.py status` / 桌面端项目列表，只读校验、不写项目文件）：当前配置指纹与交付记录一致 + 素材隔离检查通过（链接/联接/跨项目硬链接拒绝）+ 成片真实存在 + FFprobe 可读 + 规格与配置一致；dual 的应有文件由候选片尺寸统一决定（候选大于平台画布时 `final_4k.mp4` + `final.mp4`，1080P 候选只发布 `final.mp4` 且不上采样假 4K）。任一不满足即 `已失效`，`DELIVER` 置 `STALE`，写 `output/STALE_WARNING.txt` 与 `logs/delivery_validation.jsonl`，旧 `state.json` 备份在 `work/backups/`。DELIVER 先在临时文件上完成 FFprobe/规格自检，全部通过后才原子发布并写 `delivery_manifest.json`，失败会回滚旧 output。
+- 项目诊断：`python scripts/project_audit.py --project projects/<菜品> [--log] [--fix]`；默认只读，`--fix` 才会把失效的 `DELIVER PASSED` 标为 `STALE`（不删除/不改名任何素材与成片）。
 - 换机器/换启动方式先跑 `python scripts/doctor.py`（Python 3.10+、ffmpeg/ffprobe 定位、编码器、
   以及 zscale/tonemap/loudnorm/ass 滤镜是否齐全；缺 zscale 时 HDR 素材无法转 SDR，doctor 会报 NOT READY）。
   工具定位顺序：环境变量 FVS_FFMPEG/FVS_FFPROBE > config/default.json 的 tools > PATH > 常见安装目录。
@@ -83,11 +86,13 @@ QC 先生成 work/qc_frames/；查看画面后写 work/visual_qc_review.json 签
 ## 选镜双模式（plan_mode）
 - `rule`：generate_plan.py 按 copy.txt 精确区间生成计划，ANALYSIS 可跳过，模型不参与选镜。只适用于 copy.txt 已带精确时间的项目；无精确时间时从头顺序切，字幕与动作对不上。
 - `model`（默认）：模型必须先看 work/frames（此模式抽帧加密到0.5秒）写 visual_analysis.json，再写 output/edit_plan.json 选镜，把每句文案对齐到动作时间点；
-  护栏：开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每条中间素材至少出现一次
-  不许漏剪、每段0.8-3.5秒、speed 0.5-2.0、subtitle_text 与 copy.txt 逐字一致且顺序相同、
-  首尾镜头不带字幕、总时长在 target_duration_sec ±2 秒内。PLAN 校验不过直接 FAILED。
+  护栏：开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每段0.8-3.5秒、speed 0.5-2.0、
+  首尾镜头不带字幕、总时长在 target_duration_sec ±2 秒内；有文案时 subtitle_text 与 copy.txt
+  逐字一致且顺序相同，无文案时任何 clip 不得写 subtitle_text。PLAN 校验不过直接 FAILED。
+  `project.json` 的 `allow_skip_sources=true` 时放开「每条中间素材至少出现一次」，
+  允许模型整条丢弃拍得不好的中间素材（默认 false；开头/结尾/编号顺序仍强制）。
   PLAN 通过后代码自动把区间回写 copy.txt（原稿存 copy.original.txt）并把 plan_mode 切为 rule，
   之后重跑/换模型都按冻结区间精确复现。配强模型跑第一次。
 - 切换方式：改项目 project.json 的 plan_mode，或建项目时 `create_project.py 菜名 --plan-mode model`。
 
-桌面端：根目录 `启动桌面端.bat`（`桌面端.py`，本地网页界面 http.server 零依赖，自动开浏览器）负责建项目准备阶段，写 project.json 新字段 export_mode(dual/1080/4k)/grade_preset(off/food/light)/subtitle_enabled/subtitle_size/title_text/platforms 并生成 WorkBuddy 指令；渲染画布、调色、字幕、标题与交付版本均按这些字段生效，plan 已有非中性 color_grade 时调色预设不叠加。
+桌面端：根目录 `启动桌面端.bat`（`桌面端.py`，本地网页界面 http.server 零依赖，自动开浏览器）负责建项目准备阶段，写 project.json 新字段 export_mode(dual/1080/4k)/grade_preset(off/food/light)/subtitle_enabled/subtitle_size/title_text/allow_skip_sources/platforms 并生成 WorkBuddy 指令；渲染画布、调色、字幕、标题与交付版本均按这些字段生效，plan 已有非中性 color_grade 时调色预设不叠加。

@@ -188,53 +188,96 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
         timestamps = _sample_timestamps(duration, interval, min_n, max_n)
         extracted: list[dict[str, Any]] = []
 
-        for idx, ts in enumerate(timestamps, start=1):
-            attempted += 1
-            out_img = clip_dir / f"f_{idx:02d}_{ts:06.2f}s.jpg"
-            vf_parts: list[str] = []
+        # Batch extraction: extract all timestamps for a clip in a single
+        # ffmpeg process (fps filter) to avoid spawning dozens of processes.
+        # Falls back to per-timestamp seek only if batch fails or under-produces.
+        batch_ok = False
+        if duration > 0 and len(timestamps) >= 2:
+            vf_parts = []
             if is_hdr:
-                # Tone-map HDR frames; raw PQ JPEGs look washed out and the
-                # agent misjudges the shot.
                 vf_parts.append(
                     "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
                     "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
                 )
+            sample_fps = len(timestamps) / max(duration, 0.1)
+            vf_parts.append(f"fps={sample_fps:.6f}")
             vf_parts.append(f"scale={thumb_w}:-2")
             map_args = ["-map", f"0:{stream_index}"] if isinstance(stream_index, int) else ["-map", "0:v:0"]
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{ts:.3f}",
-                "-i",
-                str(src),
-                *map_args,
-                "-frames:v",
-                "1",
-                "-vf",
-                ",".join(vf_parts),
-                "-q:v",
-                "4",
-                str(out_img),
+            batch_pattern = clip_dir / "b_%03d.jpg"
+            cmd_batch = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src), *map_args,
+                "-vf", ",".join(vf_parts),
+                "-frames:v", str(len(timestamps)),
+                "-q:v", "4", str(batch_pattern),
             ]
-            res = run_cmd(cmd, log_file=log_file, timeout=60)
-            if res.returncode == 0 and out_img.exists() and out_img.stat().st_size > 0:
-                extracted.append({"time_sec": ts, "path": str(out_img)})
-                all_frames.append(out_img)
-                label = f"{src.name} {ts:.1f}s"
-                frame_labels.append(label)
-                clip_frames.append((out_img, label))
+            res_batch = run_cmd(cmd_batch, log_file=log_file, timeout=180)
+            batch_files = sorted(clip_dir.glob("b_*.jpg"))
+            if res_batch.returncode == 0 and len(batch_files) >= max(1, int(len(timestamps) * 0.8)):
+                batch_ok = True
+                for idx, bimg in enumerate(batch_files[: len(timestamps)], start=1):
+                    ts = timestamps[idx - 1]
+                    out_img = clip_dir / f"f_{idx:02d}_{ts:06.2f}s.jpg"
+                    bimg.replace(out_img)
+                    extracted.append({"time_sec": ts, "path": str(out_img)})
+                    all_frames.append(out_img)
+                    label = f"{src.name} {ts:.1f}s"
+                    frame_labels.append(label)
+                    clip_frames.append((out_img, label))
             else:
-                errors.append(
-                    {
-                        "source": src.name,
-                        "time_sec": str(ts),
-                        "error": (res.stderr or res.stdout or f"exit {res.returncode}").strip(),
-                    }
-                )
+                for bimg in batch_files:
+                    bimg.unlink(missing_ok=True)
+
+        if not batch_ok:
+            for idx, ts in enumerate(timestamps, start=1):
+                attempted += 1
+                out_img = clip_dir / f"f_{idx:02d}_{ts:06.2f}s.jpg"
+                vf_parts = []
+                if is_hdr:
+                    # Tone-map HDR frames; raw PQ JPEGs look washed out and the
+                    # agent misjudges the shot.
+                    vf_parts.append(
+                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                        "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                    )
+                vf_parts.append(f"scale={thumb_w}:-2")
+                map_args = ["-map", f"0:{stream_index}"] if isinstance(stream_index, int) else ["-map", "0:v:0"]
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(src),
+                    *map_args,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    ",".join(vf_parts),
+                    "-q:v",
+                    "4",
+                    str(out_img),
+                ]
+                res = run_cmd(cmd, log_file=log_file, timeout=60)
+                if res.returncode == 0 and out_img.exists() and out_img.stat().st_size > 0:
+                    extracted.append({"time_sec": ts, "path": str(out_img)})
+                    all_frames.append(out_img)
+                    label = f"{src.name} {ts:.1f}s"
+                    frame_labels.append(label)
+                    clip_frames.append((out_img, label))
+                else:
+                    errors.append(
+                        {
+                            "source": src.name,
+                            "time_sec": str(ts),
+                            "error": (res.stderr or res.stdout or f"exit {res.returncode}").strip(),
+                        }
+                    )
+        else:
+            attempted += len(timestamps)
 
         manifest_clips.append(
             {

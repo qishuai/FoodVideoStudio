@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 from typing import Any
 
@@ -27,7 +28,7 @@ STAGES = [
     "QC",
     "DELIVER",
 ]
-STATUSES = ["PENDING", "RUNNING", "PASSED", "FAILED", "BLOCKED", "NOT_VERIFIED"]
+STATUSES = ["PENDING", "RUNNING", "PASSED", "FAILED", "BLOCKED", "NOT_VERIFIED", "STALE"]
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".mts", ".m2ts"}
 EVIDENCE_TYPES = {"ASR", "VISUAL", "USER", "INFERENCE"}
 
@@ -327,10 +328,47 @@ def extract_rotation(stream: dict[str, Any]) -> int:
     return 0
 
 
+def is_junction(path: Path) -> bool:
+    """True when path is a Windows NTFS directory junction.
+
+    ``Path.is_junction`` only exists on Python 3.12+; on 3.10/3.11 (still a
+    supported runtime) fall back to the reparse-point tag from ``os.lstat``.
+    """
+    try:
+        method = getattr(path, "is_junction", None)
+        if method is not None and method():
+            return True
+    except OSError:
+        pass
+    if os.name != "nt":
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    mount_tag = int(getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+    if tag:
+        return tag == mount_tag
+    # No tag information available: a directory marked as a reparse point is
+    # treated conservatively as a junction so link escape is never silent.
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    if attrs & reparse_flag:
+        # lstat mode never follows the reparse point, so a broken junction is
+        # still classified as a directory link instead of silently "safe".
+        return stat.S_ISDIR(int(getattr(st, "st_mode", 0) or 0))
+    return False
+
+
 def is_link(path: Path) -> bool:
-    """True when path is a symlink or Windows NTFS junction."""
-    is_junction = getattr(path, "is_junction", None)
-    return path.is_symlink() or bool(is_junction and is_junction())
+    """True when path is a symlink or Windows NTFS junction (Python 3.10+)."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    return is_junction(path)
 
 
 def safe_rmtree(project: Path, target: Path) -> None:
@@ -871,6 +909,9 @@ def validate_project_settings(project: Path) -> list[str]:
             errors.append(str(exc))
     if data.get("subtitle_enabled") is not None and not isinstance(data["subtitle_enabled"], bool):
         errors.append(f"subtitle_enabled must be true or false, got {data['subtitle_enabled']!r}")
+    if data.get("allow_skip_sources") is not None and not isinstance(data["allow_skip_sources"], bool):
+        errors.append(
+            f"allow_skip_sources must be true or false, got {data['allow_skip_sources']!r}")
     if data.get("subtitle_size") is not None and (
             not isinstance(data["subtitle_size"], str)
             or data["subtitle_size"].strip().lower() not in SUBTITLE_SIZES):
@@ -918,18 +959,27 @@ def validate_model_plan(plan: Any, project: Path, copy_texts: list[str] | None =
     is set. Same guardrails cover hand-written/frozen plans in rule mode;
     a frozen plan passed these when selected, so reproduction keeps every
     middle source.
+
+    Two opt-outs, both off by default so existing projects keep their
+    current behavior:
+    - 字幕可空：copy.txt 缺失或没有文案行时不再拒绝整个计划，但计划里
+      不允许出现任何 subtitle_text（下面的逐字一致校验会兜住）。
+    - project.json 的 allow_skip_sources=true：允许模型整条丢弃不用的
+      中间素材，「每条中间素材至少一次」不再强制。
     """
     errors: list[str] = []
     if not isinstance(plan, dict) or not isinstance(plan.get("clips"), list) or len(plan["clips"]) < 2:
         return ["model plan must contain at least 2 clips (opening + closing)"]
-    if copy_texts is None:
-        return ["copy.txt fixed copy is required in model mode; "
-                "the model must not invent subtitle copy"]
+    # 字幕可空：None（没有 copy.txt）和 []（copy.txt 没有文案行）等价。
+    # 计划若仍带 subtitle_text，下面的逐字一致校验会判它不合格。
+    copy_texts = [str(t).strip() for t in (copy_texts or []) if str(t).strip()]
     clips = plan["clips"]
     sources = sorted((p.name for p in usable_input_videos(project)), key=_numeric_sort_key)
     if not sources:
         return ["input/original/ has no video files"]
     index = {name: i for i, name in enumerate(sources)}
+    settings = read_project_settings(project)
+    allow_skip = bool(settings.get("allow_skip_sources"))
 
     def clip_source(clip: Any) -> str:
         return str(clip.get("source") or "") if isinstance(clip, dict) else ""
@@ -968,15 +1018,16 @@ def validate_model_plan(plan: Any, project: Path, copy_texts: list[str] | None =
             errors.append(f"clip {pos} speed {speed} outside [0.5, 2.0]")
 
     # No skipped process shots: every middle source at least once.
-    used = {clip_source(c) for c in clips if isinstance(c, dict)}
-    missing_middle = [name for name in sources[1:-1] if name not in used]
-    if missing_middle:
-        errors.append(
-            "plan skips middle source(s), every process source must appear "
-            f"at least once: {', '.join(missing_middle)}")
+    # allow_skip_sources=true（project.json）时放开，允许模型整条丢弃。
+    if not allow_skip:
+        used = {clip_source(c) for c in clips if isinstance(c, dict)}
+        missing_middle = [name for name in sources[1:-1] if name not in used]
+        if missing_middle:
+            errors.append(
+                "plan skips middle source(s), every process source must appear "
+                f"at least once: {', '.join(missing_middle)}")
 
     # Total duration vs target (same criterion as QC: target ± tolerance).
-    settings = read_project_settings(project)
     target_dur = safe_float(settings.get("target_duration_sec"))
     if target_dur is None:
         target_dur = safe_float((plan.get("output") or {}).get("target_duration_sec"))

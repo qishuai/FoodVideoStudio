@@ -158,6 +158,19 @@ class TestHdrColor(unittest.TestCase):
             self.assertEqual(v_out.get("color_primaries"), "bt709")
             self.assertEqual(v_out.get("pix_fmt"), "yuv420p")
 
+    def test_hdr_no_double_matrix_shift(self):
+        """HDR -> BT.709 color_prefix must NOT be re-interpreted as bt2020 in
+        _build_fit_filter (TD-01), for both cover and blur-pad paths."""
+        import stage_render
+
+        hdr_stream = {"color_space": "bt2020nc", "color_range": "pc"}
+        f_cover = stage_render._build_fit_filter(540, 960, "cover", hdr_stream, already_bt709=True)
+        f_blur = stage_render._build_fit_filter(540, 960, "blur-pad", hdr_stream, already_bt709=True)
+        self.assertIn("in_color_matrix=bt709:in_range=tv", f_cover)
+        self.assertNotIn("in_color_matrix=bt2020", f_cover)
+        self.assertIn("in_color_matrix=bt709:in_range=tv", f_blur)
+        self.assertNotIn("in_color_matrix=bt2020", f_blur)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
 class TestDeliverExport1080(unittest.TestCase):

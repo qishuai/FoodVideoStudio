@@ -39,6 +39,7 @@ from fvs_common import (
     validated_tool,
     write_json,
 )
+from fvs_safety import compute_config_fingerprint, fingerprint_components_diff
 
 
 def _check(name: str, status: str, detail: str, required: bool = True) -> dict[str, Any]:
@@ -321,13 +322,16 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
         )
 
     if not must_mute and a_streams and ffmpeg:
-        vol = run_cmd(
-            [ffmpeg, "-hide_banner", "-i", str(candidate), "-af", "volumedetect", "-f", "null", "-"],
+        # Single audio decode pass: run volumedetect and ebur128 together
+        # instead of decoding the whole 4K file twice.
+        audio_qc = run_cmd(
+            [ffmpeg, "-hide_banner", "-i", str(candidate), "-vn",
+             "-af", "volumedetect,ebur128=peak=true", "-f", "null", "-"],
             log_file=log_file, timeout=300,
         )
-        vol_text = (vol.stderr or "") + (vol.stdout or "")
-        m_max = re.search(r"max_volume:\s*(-?[\d.]+) dB", vol_text)
-        m_mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", vol_text)
+        audio_text = (audio_qc.stderr or "") + (audio_qc.stdout or "")
+        m_max = re.search(r"max_volume:\s*(-?[\d.]+) dB", audio_text)
+        m_mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", audio_text)
         if m_max:
             max_db = float(m_max.group(1))
             mean_db = float(m_mean.group(1)) if m_mean else None
@@ -341,14 +345,7 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
             )
         else:
             checks.append(_check("loudness_peak", "FAILED", "volumedetect produced no max_volume"))
-        # Integrated loudness of the whole piece (ebur128), not just peak.
-        ebu = run_cmd(
-            [ffmpeg, "-hide_banner", "-i", str(candidate),
-             "-af", "ebur128=peak=true", "-f", "null", "-"],
-            log_file=log_file, timeout=300,
-        )
-        ebu_text = (ebu.stderr or "") + (ebu.stdout or "")
-        m_lufs = re.findall(r"I:\s*(-?[\d.]+) LUFS", ebu_text)
+        m_lufs = re.findall(r"I:\s*(-?[\d.]+) LUFS", audio_text)
         loudnorm_cfg = (cfg.get("audio") or {}).get("loudnorm") or {}
         target_lufs = float(loudnorm_cfg.get("integrated_lufs", -16))
         if m_lufs:
@@ -389,28 +386,41 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
             )
         )
 
-    # Full decode check
+    # Full decode + black/freeze detection in a single video decode pass
+    # (cuts 4K QC time roughly in half while keeping every check identical).
     if ffmpeg:
-        dec = run_cmd([ffmpeg, "-v", "error", "-i", str(candidate), "-f", "null", "-"], log_file=log_file, timeout=300)
-        dec_ok = dec.returncode == 0
+        black_min = float(q_cfg.get("blackdetect_min_duration", 0.25))
+        black_pix_th = float(q_cfg.get("blackdetect_pix_th", 0.1))
+        freeze_min = float(q_cfg.get("freezedetect_min_duration", 2.5))
+        freeze_noise_db = float(q_cfg.get("freezedetect_noise_db", -50))
+        vf_qc = (
+            f"blackdetect=d={black_min}:pix_th={black_pix_th},"
+            f"freezedetect=n={freeze_noise_db}dB:d={freeze_min}"
+        )
+        qc_dec = run_cmd(
+            [ffmpeg, "-hide_banner", "-i", str(candidate), "-vf", vf_qc, "-an", "-f", "null", "-"],
+            log_file=log_file, timeout=300,
+        )
+        dec_ok = qc_dec.returncode == 0
+        dec_text = (qc_dec.stderr or "") + "\n" + (qc_dec.stdout or "")
+        blacks: list[dict[str, float]] = [
+            {"start": float(m.group(1)), "end": float(m.group(2)), "duration": float(m.group(3))}
+            for m in re.finditer(
+                r"black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)", dec_text
+            )
+        ]
+        freezes: list[dict[str, float]] = [
+            {"duration": float(m.group(1))}
+            for m in re.finditer(r"freeze_duration:\s*([\d.]+)", dec_text)
+        ]
         checks.append(
             _check(
                 "full_decode",
                 "PASSED" if dec_ok else "FAILED",
-                "Clean full decode" if dec_ok else (dec.stderr or f"exit {dec.returncode}").strip()[:300],
+                "Clean full decode" if dec_ok else (qc_dec.stderr or f"exit {qc_dec.returncode}").strip()[:300],
             )
         )
-
-        blacks, freezes, bf_ok = _detect_black_and_freeze(
-            ffmpeg=ffmpeg,
-            video_path=candidate,
-            black_min=float(q_cfg.get("blackdetect_min_duration", 0.25)),
-            black_pix_th=float(q_cfg.get("blackdetect_pix_th", 0.1)),
-            freeze_min=float(q_cfg.get("freezedetect_min_duration", 2.5)),
-            freeze_noise_db=float(q_cfg.get("freezedetect_noise_db", -50)),
-            log_file=log_file,
-        )
-        if not bf_ok:
+        if not dec_ok:
             checks.append(_check("black_detect", "FAILED", "blackdetect command failed; cannot verify"))
             checks.append(_check("freeze_detect", "NOT_VERIFIED", "freezedetect command failed", required=False))
         else:
@@ -547,6 +557,7 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
     # Freshness: candidate must match the render that produced it, and the
     # plan/subtitles/inputs must not have changed since that render.
     meta = read_json(dirs["work"] / "render_meta.json")
+    current_fp = compute_config_fingerprint(project, cfg=cfg)
     stale_reasons: list[str] = []
     if not isinstance(meta, dict):
         stale_reasons.append("work/render_meta.json missing; re-run RENDER")
@@ -567,6 +578,15 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
             stale_reasons.append("project.json changed since RENDER")
         if meta.get("copy_sha256") != copy_file_sha256(project):
             stale_reasons.append("fixed copy changed since RENDER")
+        # V2 unified config fingerprint (materials SHA-256, plan, copy,
+        # subtitles, grade, audio, resolution, fps, export mode, render params)
+        if not meta.get("config_fingerprint"):
+            stale_reasons.append(
+                "work/render_meta.json 缺少 config_fingerprint（旧版渲染结果，需重跑 RENDER）")
+        elif meta.get("config_fingerprint") != current_fp["fingerprint"]:
+            diffs = fingerprint_components_diff(
+                meta.get("config_fingerprint_components"), current_fp["components"])
+            stale_reasons.append("配置指纹变化（" + "；".join(diffs) + "）")
     checks.append(
         _check(
             "render_freshness",
@@ -587,6 +607,7 @@ def _run_qc_inner(project: Path, config_path: Path | None = None) -> int:
         "subtitles_sha256": sha256_file(srt_path),
         "input_fingerprint": input_fingerprint(project),
         "config_sha256": config_sha256(cfg),
+        "config_fingerprint": current_fp["fingerprint"],
         "project_json_sha256": sha256_file(project / "project.json"),
         "copy_sha256": copy_file_sha256(project),
         "duration_sec": round(duration, 3),

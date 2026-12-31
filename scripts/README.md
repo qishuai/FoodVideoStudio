@@ -17,6 +17,9 @@
 - `scripts/cleanup_project.py`：清理可再生中间文件（默认 dry-run，`--apply` 才删）
 - `scripts/create_project.py`：新建菜品项目（TASK.md + project.json + copy.txt + input/original）；`--plan-mode model|rule`，默认 model
 - `scripts/generate_plan.py`：rule 模式按固定规则生成 edit_plan（编号排序、首尾成品、copy.txt 精确区间绑镜头），PLAN 阶段缺计划时自动调用；model 模式（默认）不自动生成，模型写计划、校验通过后区间冻结回写 copy.txt 并切 rule
+- `scripts/fvs_safety.py`：V2 数据安全层 —— 素材 SHA-256 清单 `work/materials_manifest.json`（每次都重算真实 SHA-256、不信任 size/mtime 缓存；跨项目重复素材只警告不删除；符号链接/NTFS 联接/跨项目硬链接报错，无法确认的外部硬链接告警）、文件名规范化索引（全角/空格/重复编号→唯一编号，只记录不改磁盘文件名）、配置指纹（素材/剪辑计划/文案字幕/调色/音频/分辨率/帧率/导出模式/渲染参数/配置）与交付校验（`validate_delivery(..., read_only=True)` 只读不写盘；指纹一致 + 素材隔离通过 + 成片存在 + FFprobe 可读 + 规格与配置一致 + 按候选片尺寸统一判定 dual 输出文件），失效时备份 `state.json`→`work/backups/`、`DELIVER=STALE`、写 `output/STALE_WARNING.txt` 与 `logs/delivery_validation.jsonl`
+- `scripts/project_audit.py`：项目诊断 CLI（素材隔离/文件名异常/跨项目重复/配置指纹/交付有效性）；`--all` 全量、`--log` 写 `logs/v2_audit_<ts>.json`、`--fix` 仅把失效的 `DELIVER PASSED` 标为 `STALE`（先备份 state，不动素材与成片）
+- `scripts/quick_cut.py`：一键快剪 —— 按文件名顺序整条拼接 + HDR→SDR BT.709 + 调色预设 + 响度归一，输出 `output/quick_cut.mp4`（真 4K 素材出 `quick_cut_4k.mp4`）。**不走九阶段门禁**，也刻意不叫 `final*.mp4`，避免冒充 QC 过的正式交付；`--preview-only` 只出 `output/grade_preview.jpg` 调色前后对比图。桌面端「只拼接 + 调色」与左侧项目「⚡ 快剪」按钮调用的就是它
 
 ## 常用命令（PowerShell）
 
@@ -39,8 +42,12 @@ python scripts\pipeline.py run --project projects\2026-12-29_beibei_pumpkin_beef
 # 单独重跑某个阶段
 python scripts\pipeline.py stage QC --project projects\2026-12-29_beibei_pumpkin_beef
 
-# 查看项目阶段状态
+# 查看项目阶段状态（含 V2 交付有效性/失效原因）
 python scripts\pipeline.py status --project projects\2026-12-29_beibei_pumpkin_beef
+
+# V2 项目诊断（只读）；确认后加 --fix 才会失效旧交付状态（先备份 state.json）
+python scripts\project_audit.py --all --log
+python scripts\project_audit.py --project projects\2026-12-29_beibei_pumpkin_beef --fix --log
 ```
 
 ## 字幕样式配置
@@ -51,4 +58,5 @@ python scripts\pipeline.py status --project projects\2026-12-29_beibei_pumpkin_b
 python -m unittest discover -s tests -p "test_units.py" -v
 python -m unittest discover -s tests -p "test_smoke.py" -v   # 合成小视频冒烟，不用真素材
 python -m unittest discover -s tests -p "test_desktop.py" -v # 桌面端逻辑与本地网页接口
+python -m unittest discover -s tests -p "test_v2_safety.py" -v # V2 素材隔离/文件名/指纹/交付校验
 ```

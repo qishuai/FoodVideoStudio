@@ -79,19 +79,14 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
             return _fail(project, stage, copy_err)
         if mode == "rule":
             # Deterministic workflow: visual analysis is irrelevant (a stale
-            # file must not fail the stage), but copy must exist and parse.
-            if copy_texts is None:
-                return _blocked(project, stage,
-                                "plan_mode=rule requires copy.txt with exact ranges; "
-                                "add it or switch plan_mode to model")
+            # file must not fail the stage). 字幕可空：没有 copy.txt 时
+            # generate_plan 走「中间素材等分」分支，同样是确定性的。
             update_state(project, "ANALYSIS", "PASSED",
                          "deterministic workflow (copy.txt fixed copy); visual analysis not required")
             print("[ANALYSIS] PASSED (deterministic copy.txt workflow)")
             return 0
-        if not copy_texts:
-            return _blocked(project, stage,
-                            "plan_mode=model requires copy.txt with fixed copy lines first; "
-                            "the model must not invent subtitle copy")
+        # 字幕可空：copy.txt 可以没有文案行，此时模型只按画面选镜，
+        # 计划里不允许出现任何 subtitle_text（validate_model_plan 会兜住）。
         visual = project / "work" / "visual_analysis.json"
         if not visual.exists():
             return _blocked(project, stage,
@@ -120,19 +115,12 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
                                 "work/edit_plan.draft.json is a draft and is not accepted; "
                                 "promote it to output/edit_plan.json explicitly")
             if mode == "model":
-                if not copy_texts:
-                    return _blocked(project, stage,
-                                    "plan_mode=model requires copy.txt with fixed copy lines; "
-                                    "the model must not invent subtitle copy")
                 return _blocked(project, stage,
                                 "plan_mode=model - inspect frames, then write "
                                 "output/edit_plan.json (opening=first source, closing=last source, "
                                 "process shots in filename order, every middle source at least once, clips 0.8-3.5s, subtitle_text "
                                 "must match copy.txt exactly, total within target_duration_sec ±2s)")
-            if copy_texts is None:
-                return _blocked(project, stage,
-                                "plan_mode=rule requires copy.txt; add fixed copy "
-                                "or switch plan_mode to model")
+            # 字幕可空：没有 copy.txt 时 generate_plan 走「中间素材等分」分支。
             from generate_plan import generate_plan
 
             try:
@@ -151,10 +139,8 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
             bound_texts = [str(c.get("subtitle_text") or "").strip()
                            for c in plan_data.get("clips") or []
                            if isinstance(c, dict) and str(c.get("subtitle_text") or "").strip()]
-            if mode == "model" and not copy_texts:
-                return _blocked(project, stage,
-                                "plan_mode=model requires copy.txt with fixed copy lines; "
-                                "refusing to freeze model-invented subtitle copy")
+            # 字幕可空：copy.txt 没有文案行是允许的；但计划带了字幕却没有
+            # copy.txt 仍然是模型自创文案，必须拦下。
             if bound_texts and copy_texts is None:
                 return _blocked(project, stage,
                                 "plan carries subtitle_text but copy.txt is missing; "
@@ -267,6 +253,17 @@ def print_status(project: Path) -> int:
         note = info.get("note", "")
         suffix = f" — {note}" if note else ""
         print(f"  {s:<10} {st:<12}{suffix}")
+    # V2 delivery validity: fingerprints + files + ffprobe + spec + dual.
+    try:
+        from fvs_safety import validate_delivery
+
+        delivery = validate_delivery(project, read_only=True)
+        verdict = "VALID" if delivery["valid"] else "STALE"
+        print(f"  DELIVERY: {verdict}（config_fingerprint={delivery['current_fingerprint'][:16]}…）")
+        for reason in delivery["reasons"]:
+            print(f"    - 失效原因：{reason}")
+    except Exception as exc:  # status must never crash on a broken project
+        print(f"  DELIVERY: 无法检查（{type(exc).__name__}: {exc}）")
     return 0
 
 

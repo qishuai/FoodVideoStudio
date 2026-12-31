@@ -23,6 +23,7 @@ from fvs_common import (
     utc_now_iso,
     write_json,
 )
+from fvs_safety import build_material_manifest
 
 
 def _probe_with_config(path: Path, cfg: dict, log_file: Path):
@@ -190,6 +191,29 @@ def run_media(project: Path, config_path: Path | None = None) -> int:
         else:
             failed_count += 1
 
+    valid_recs = [r for r in records if r.get("status") == "OK"]
+    max_short = 0
+    max_long = 0
+    hdr_count = 0
+    for r in valid_recs:
+        v = r.get("video") or {}
+        dw = int(v.get("display_width") or v.get("width") or 0)
+        dh = int(v.get("display_height") or v.get("height") or 0)
+        if dw > 0 and dh > 0:
+            max_short = max(max_short, min(dw, dh))
+            max_long = max(max_long, max(dw, dh))
+        if str(v.get("color_transfer") or "") in {"smpte2084", "arib-std-b67"}:
+            hdr_count += 1
+    has_true_4k = max_short >= 2000 or max_long >= 3600
+    source_profile = {
+        "max_short_side": max_short,
+        "max_long_side": max_long,
+        "has_true_4k": has_true_4k,
+        "has_hdr": hdr_count > 0,
+        "hdr_clip_count": hdr_count,
+        "recommended_export_mode": "dual" if has_true_4k else "1080",
+    }
+
     inventory = {
         "scanned_at": utc_now_iso(),
         "project": project.name,
@@ -198,9 +222,30 @@ def run_media(project: Path, config_path: Path | None = None) -> int:
         "valid_files": valid_count,
         "failed_files": failed_count,
         "total_duration_sec": round(total_duration, 3),
+        "source_profile": source_profile,
         "files": records,
     }
+    # V2 data safety: SHA-256 manifest, filename normalisation index,
+    # cross-project duplicate warning (warning only, never deletes).
+    material_manifest = build_material_manifest(project, write=True)
+    isolation_errors = list(material_manifest.get("isolation_errors") or [])
+    isolation_warnings = list(material_manifest.get("isolation_warnings") or [])
+    duplicates = list(material_manifest.get("cross_project_duplicates") or [])
+    inventory["materials_manifest"] = "work/materials_manifest.json"
+    inventory["material_sha256"] = {
+        f["filename"]: f["sha256"] for f in material_manifest.get("files") or []}
+    inventory["material_normalized_names"] = {
+        f["filename"]: f["normalized_name"] for f in material_manifest.get("files") or []}
+    inventory["material_isolation_errors"] = isolation_errors
+    inventory["material_isolation_warnings"] = isolation_warnings
+    inventory["material_duplicate_warnings"] = duplicates
     write_json(dirs["work"] / "media_inventory.json", inventory)
+
+    if isolation_errors:
+        detail = "；".join(isolation_errors)
+        update_state(project, "MEDIA", "FAILED", f"素材隔离检查未通过：{detail}")
+        print(f"[MEDIA] FAILED: {detail}")
+        return 1
 
     if valid_count == 0:
         update_state(project, "MEDIA", "FAILED", "All input files failed to parse")
@@ -208,6 +253,25 @@ def run_media(project: Path, config_path: Path | None = None) -> int:
         return 1
 
     status_note = f"valid={valid_count}, failed={failed_count}, duration={total_duration:.2f}s"
+    proj_export = str(read_project_settings(project).get("export_mode") or "").strip().lower()
+    if valid_recs and not has_true_4k and proj_export in {"dual", "4k"}:
+        warn_4k = (
+            f"源素材最高仅 {max_short}x{max_long}，并非真 4K；"
+            f"当前 export_mode={proj_export} 会上采样浪费算力和体积，建议改为 1080"
+        )
+        status_note += f"; WARNING {warn_4k}"
+        print(f"[MEDIA] WARNING: {warn_4k}")
+    if hdr_count > 0:
+        status_note += f"; HDR={hdr_count}条(将自动 tone-map 转 SDR BT.709)"
+    if duplicates:
+        dup_desc = "；".join(
+            f"{d.get('file')} 与项目 {d.get('other_project')} 的 {d.get('other_file')} 完全相同"
+            for d in duplicates[:5])
+        status_note += f"; WARNING 跨项目重复素材: {dup_desc}"
+        print(f"[MEDIA] WARNING: 跨项目重复素材（不会自动删除，请人工确认）：{dup_desc}")
+    for warning in isolation_warnings[:5]:
+        status_note += f"; WARNING {warning}"
+        print(f"[MEDIA] WARNING: {warning}")
     if failed_count > 0:
         raw_allow = read_project_settings(project).get("allow_failed_media") or []
         if not isinstance(raw_allow, list) or not all(isinstance(x, str) for x in raw_allow):

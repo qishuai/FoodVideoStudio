@@ -48,6 +48,14 @@ from fvs_common import (
     utc_now_iso,
     validated_tool,
 )
+from fvs_safety import (
+    compute_config_fingerprint,
+    delivery_output_plan,
+    fingerprint_components_diff,
+    record_delivery_manifest,
+    validate_delivery,
+    validate_output_artifacts,
+)
 
 REQUIRED_OUTPUTS = [
     "final.mp4",
@@ -182,27 +190,68 @@ def _stale_reasons(project: Path, dirs: dict[str, Path], val: dict[str, Any], ca
     return reasons
 
 
+def _backup_for_rollback(path: Path) -> Path | None:
+    """Keep an existing output recoverable without a window where the
+    published name is missing. Prefers a same-volume hard link (cheap and
+    atomic); falls back to copy2 on filesystems without hard links.
+
+    Returns None when *path* does not exist; raises OSError when a backup of
+    an existing file cannot be created (caller must abort before publishing).
+    """
+    if not path.is_file():
+        return None
+    bak = path.with_name(f".{path.name}.bak.{os.getpid()}")
+    try:
+        if bak.exists():
+            bak.unlink()
+    except OSError:
+        pass
+    try:
+        os.link(path, bak)
+        return bak
+    except OSError:
+        shutil.copy2(path, bak)
+        return bak
+
+
 def run_deliver(project: Path, config_path: Path | None = None) -> int:
     cfg = load_config(config_path)  # default config too (tools paths etc.)
     dirs = ensure_project_dirs(project)
     log_file = dirs["logs"] / "stage_deliver.log"
     update_state(project, "DELIVER", "RUNNING", "Publishing final deliverables")
-    final_mp4 = dirs["output"] / "final.mp4"
-    final_4k = dirs["output"] / "final_4k.mp4"
-    warning_path = dirs["output"] / "STALE_WARNING.txt"
+    output_dir = dirs["output"]
+    final_mp4 = output_dir / "final.mp4"
+    final_4k = output_dir / "final_4k.mp4"
+    warning_path = output_dir / "STALE_WARNING.txt"
+    manifest_path = output_dir / "delivery_manifest.json"
+
+    def _existing_delivery_valid() -> bool:
+        try:
+            return bool(validate_delivery(project, cfg=cfg, read_only=True).get("valid"))
+        except Exception:
+            return False
 
     def fail(status: str, msg: str) -> int:
         update_state(project, "DELIVER", status, msg)
         print(f"[DELIVER] {status}: {msg}")
-        if final_mp4.exists() or final_4k.exists():
-            warning_path.write_text(
-                "警告：本次交付未通过，output/final.mp4 与 output/final_4k.mp4 是旧版本，不要发布。\n"
-                f"原因：{msg}\n时间：{utc_now_iso()}\n",
-                encoding="utf-8",
-            )
+        if not (final_mp4.exists() or final_4k.exists()):
+            return 1
+        if _existing_delivery_valid():
+            # This attempt failed BEFORE touching output; the old delivery is
+            # still valid for the current config, so do not label it stale.
+            try:
+                warning_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return 1
+        warning_path.write_text(
+            "警告：本次交付未通过，output/final.mp4 与 output/final_4k.mp4 是旧版本，不要发布。\n"
+            f"原因：{msg}\n时间：{utc_now_iso()}\n",
+            encoding="utf-8",
+        )
         return 1
 
-    val = read_json(dirs["output"] / "validation_report.json")
+    val = read_json(output_dir / "validation_report.json")
     if not isinstance(val, dict) or val.get("overall_status") != "PASSED":
         return fail("BLOCKED", "QC validation_report.json is missing or not PASSED; run QC first")
 
@@ -217,8 +266,8 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
         return fail("BLOCKED", "Stale QC result (" + "; ".join(stale) + "); re-run RENDER and QC")
 
     # Only output/edit_plan.json is a formal plan; work/edit_plan.draft.json
-    # is never promoted. Everything that can fail happens BEFORE final.mp4
-    # is touched.
+    # is never promoted. Everything that can fail happens BEFORE output/ is
+    # touched (temp build + pre-publish FFprobe/spec validation).
     ffmpeg, _ = validated_tool("ffmpeg", cfg, log_file)
     cand_info = _probe_info(cfg, candidate, log_file)
     duration = cand_info.get("duration") or float(val.get("duration_sec") or 0.0)
@@ -230,28 +279,37 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
         mode = export_mode(read_project_settings(project))
     except ValueError as exc:
         return fail("FAILED", f"Invalid project.json: {exc}")
-    bigger_than_platform = cand_w > platform["width"] and cand_h > platform["height"]
-    if mode == "4k":
-        # Only a true master-size candidate may become final_4k.mp4; never
-        # upscale a smaller render into a fake 4K.
-        if (cand_w, cand_h) != (master["width"], master["height"]):
-            return fail("FAILED",
-                        f"export_mode=4k requires a master-size candidate "
-                        f"{master['width']}x{master['height']}, got {cand_w}x{cand_h}; "
-                        "re-render instead of upscaling")
-        produce_final, produce_4k, downscale = False, True, False
-    elif mode == "1080":
-        # Bigger than platform -> downscale; equal/smaller -> copy as-is
-        # (never upscale). No final_4k.mp4 in this mode.
-        produce_final, produce_4k = True, False
-        downscale = bigger_than_platform
-    else:
-        # Dual export only when the candidate is bigger than platform size;
-        # legacy 1080 plans must not be upscaled into a fake 4K master.
-        produce_4k = bigger_than_platform
-        produce_final, downscale = True, produce_4k
+    # V2: the render must still match the current config fingerprint before
+    # anything is published (materials SHA-256, plan, copy/subtitles, grade,
+    # audio, resolution, fps, export mode, render params). A render_meta
+    # without the fingerprint is a pre-V2 render and must be re-rendered;
+    # a missing render_meta (legacy/manual validation) records the current
+    # fingerprint at delivery time and is still checked afterwards.
+    fp_now = compute_config_fingerprint(project, cfg=cfg)
+    render_meta = read_json(dirs["work"] / "render_meta.json")
+    if isinstance(render_meta, dict):
+        if not render_meta.get("config_fingerprint"):
+            return fail("BLOCKED",
+                        "work/render_meta.json 缺少 config_fingerprint（旧版渲染结果），"
+                        "请重跑 RENDER 和 QC 后再交付")
+        if render_meta.get("config_fingerprint") != fp_now["fingerprint"]:
+            diffs = fingerprint_components_diff(
+                render_meta.get("config_fingerprint_components"), fp_now["components"])
+            return fail("BLOCKED",
+                        "配置指纹自 RENDER 后已变化（" + "；".join(diffs) + "），"
+                        "请重跑 RENDER 和 QC 后再交付")
+    # Single source of truth for which exports this mode/candidate produces
+    # (shared with validate_delivery/record_delivery_manifest).
+    try:
+        specs = delivery_output_plan(mode, cfg, (cand_w, cand_h))
+    except ValueError as exc:
+        return fail("FAILED", str(exc))
+    produce_final = any(spec["name"] == "final.mp4" for spec in specs)
+    produce_4k = any(spec["name"] == "final_4k.mp4" for spec in specs)
+    downscale = any(spec["name"] == "final.mp4" and spec.get("action") == "downscale"
+                    for spec in specs)
     required_outputs = _required_outputs(produce_final, produce_4k)
-    preview_tmp = dirs["output"] / f"preview.tmp.{os.getpid()}.jpg"
+    preview_tmp = output_dir / f"preview.tmp.{os.getpid()}.jpg"
     preview_ok = bool(ffmpeg) and _build_preview(ffmpeg, candidate, preview_tmp, duration, log_file)
     if not preview_ok:
         preview_tmp.unlink(missing_ok=True)
@@ -266,46 +324,65 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
     missing = [
         name for name in required_outputs
         if name not in produced
-        and not ((dirs["output"] / name).exists() and (dirs["output"] / name).stat().st_size > 0)
+        and not ((output_dir / name).exists() and (output_dir / name).stat().st_size > 0)
     ]
     if missing:
         preview_tmp.unlink(missing_ok=True)
         return fail("FAILED", f"missing required outputs: {missing}")
 
-    # Prepare every artifact as a temp file first (both exports, preview,
-    # report), verify, then replace them all together.
-    final_tmp = dirs["output"] / f"final.tmp.{os.getpid()}.mp4"
-    final_4k_tmp = dirs["output"] / f"final_4k.tmp.{os.getpid()}.mp4"
-    report_tmp = dirs["output"] / f"report.tmp.{os.getpid()}.txt"
+    # Prepare every artifact as a temp file in output/ (same volume as the
+    # final names, so Windows replace() never crosses disks), validate the
+    # temp files, then publish transactionally.
+    final_tmp = output_dir / f"final.tmp.{os.getpid()}.mp4"
+    final_4k_tmp = output_dir / f"final_4k.tmp.{os.getpid()}.mp4"
+    report_tmp = output_dir / f"report.tmp.{os.getpid()}.txt"
     tmps = [final_tmp, final_4k_tmp, preview_tmp, report_tmp]
+
+    def cleanup_tmps() -> None:
+        for tmp in tmps:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    temp_paths: dict[str, Path] = {}
     try:
         if produce_4k:
             shutil.copy2(candidate, final_4k_tmp)
             if sha256_file(final_4k_tmp) != sha256_file(candidate):
-                for tmp in tmps:
-                    tmp.unlink(missing_ok=True)
+                cleanup_tmps()
                 return fail("FAILED", "final_4k.mp4 copy verification failed (sha256 mismatch)")
+            temp_paths["final_4k.mp4"] = final_4k_tmp
         if produce_final and downscale:
             if not ffmpeg or not _downscale_platform(ffmpeg, candidate, final_tmp, cfg,
                                                      bool(cand_info.get("has_audio")), log_file):
-                for tmp in tmps:
-                    tmp.unlink(missing_ok=True)
+                cleanup_tmps()
                 return fail("FAILED", "platform downscale (final.mp4) failed")
-            plat_info = _probe_info(cfg, final_tmp, log_file)
-            if (plat_info.get("width"), plat_info.get("height")) != (platform["width"], platform["height"]):
-                for tmp in tmps:
-                    tmp.unlink(missing_ok=True)
-                return fail("FAILED", f"platform export size mismatch: {plat_info}")
+            temp_paths["final.mp4"] = final_tmp
         elif produce_final:
             shutil.copy2(candidate, final_tmp)
             if sha256_file(final_tmp) != sha256_file(candidate):
-                for tmp in tmps:
-                    tmp.unlink(missing_ok=True)
+                cleanup_tmps()
                 return fail("FAILED", "final.mp4 copy verification failed (sha256 mismatch)")
+            temp_paths["final.mp4"] = final_tmp
+
+        # P0-2: pre-publish self-check on the TEMP files (FFprobe, resolution,
+        # fps, audio policy). Nothing in output/ has been touched yet.
+        fps_expected = float((fp_now["components"].get("output") or {}).get("fps") or 0)
+        audio_mode = str((fp_now["components"].get("audio") or {}).get("audio_mode") or "")
+        _pre_checks, pre_reasons, _pre_files = validate_output_artifacts(
+            cfg, specs, temp_paths, fps_expected, audio_mode, manifest_files=None, mode=mode)
+        if pre_reasons:
+            cleanup_tmps()
+            return fail("FAILED", "交付前自检失败：" + "；".join(pre_reasons))
+
         sub_review = read_json(dirs["work"] / "subtitle_review.json") or {}
         checks: list[dict[str, Any]] = val.get("checks") or []
-        mode_label = {"dual": "dual（双导出）", "1080": "1080（仅平台版）",
-                      "4k": "4k（仅4K母版）"}[mode]
+        if mode == "dual" and not produce_4k:
+            mode_label = "dual（候选未超过平台尺寸，仅发布平台版，不上采样 4K）"
+        else:
+            mode_label = {"dual": "dual（双导出）", "1080": "1080（仅平台版）",
+                          "4k": "4k（仅4K母版）"}[mode]
         lines = [
             "FoodVideoStudio 交付报告",
             f"项目：{project.name}",
@@ -335,11 +412,12 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
             lines.append("- 未生成 final.mp4：export_mode=4k 只交付4K母版，残留平台版已删除。")
         elif not produce_4k:
             lines.append(
-                "- 未生成 final_4k.mp4：候选片为旧计划尺寸（非 4K 母版），不做假放大；"
-                "新项目默认渲染 2160x3840 母版后自动双导出。")
+                "- 未生成 final_4k.mp4：候选片未超过平台尺寸（1080P 候选不做假 4K 上采样），"
+                "仅发布平台版 final.mp4。")
         lines += [
             f"字幕条数：{sub_review.get('entry_count', 'N/A')}",
             f"字幕警告：{sub_review.get('warning_count', 'N/A')}",
+            f"配置指纹：{fp_now['fingerprint']}",
             "",
             "质检明细（REQ=必须通过，OPT=参考）：",
         ]
@@ -351,32 +429,74 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
             if name in produced:
                 lines.append(f"- [OK] output/{name}")
             else:
-                pth = dirs["output"] / name
+                pth = output_dir / name
                 if pth.exists() and pth.stat().st_size > 0:
                     lines.append(f"- [OK] output/{name} ({pth.stat().st_size} bytes)")
                 else:
                     lines.append(f"- [MISSING] output/{name}")
         report_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # Publish: replaces only from here; warning cleared last. Exports
-        # this mode does not produce are removed so a stale file from an
-        # older delivery can never be published by mistake.
-        if produce_4k:
-            final_4k_tmp.replace(final_4k)
-        else:
-            final_4k.unlink(missing_ok=True)
-        if produce_final:
-            final_tmp.replace(final_mp4)
-        else:
-            final_mp4.unlink(missing_ok=True)
-        preview_tmp.replace(dirs["output"] / "preview.jpg")
-        report_tmp.replace(dirs["output"] / "report.txt")
-        warning_path.unlink(missing_ok=True)
+        # Publish transaction: keep old files as same-volume backups; replace
+        # all outputs, write delivery_manifest.json last, then verify. Any
+        # failure rolls output/ back to the previous state.
+        targets = [final_4k, final_mp4, output_dir / "preview.jpg",
+                   output_dir / "report.txt", manifest_path]
+        prev: dict[Path, Path | None] = {}
+        backups_ready = False
+        try:
+            for dst in targets:
+                prev[dst] = _backup_for_rollback(dst)
+            backups_ready = True
+            if produce_4k:
+                final_4k_tmp.replace(final_4k)
+            else:
+                final_4k.unlink(missing_ok=True)
+            if produce_final:
+                final_tmp.replace(final_mp4)
+            else:
+                final_mp4.unlink(missing_ok=True)
+            preview_tmp.replace(output_dir / "preview.jpg")
+            report_tmp.replace(output_dir / "report.txt")
+            # Manifest is generated only after every output file is in place.
+            record_delivery_manifest(project, cfg, fingerprint=fp_now, mode=mode,
+                                     candidate_size=(cand_w, cand_h))
+            self_check = validate_delivery(
+                project, cfg=cfg, fp=fp_now, read_only=True,
+                candidate_size=(cand_w, cand_h))
+            if not self_check.get("valid"):
+                raise RuntimeError("发布后交付自检失败："
+                                   + "；".join(self_check.get("reasons") or []))
+        except Exception as exc:
+            if backups_ready:
+                for dst in targets:
+                    bak = prev.get(dst)
+                    try:
+                        if bak is not None and bak.exists():
+                            bak.replace(dst)
+                        elif bak is None:
+                            dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            else:
+                for bak in prev.values():
+                    if bak is not None:
+                        try:
+                            bak.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            cleanup_tmps()
+            return fail("FAILED", f"交付发布失败：{type(exc).__name__}: {exc}")
+        for bak in prev.values():
+            if bak is not None:
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except Exception as exc:
-        for tmp in tmps:
-            tmp.unlink(missing_ok=True)
+        cleanup_tmps()
         return fail("FAILED", f"publish failed: {type(exc).__name__}: {exc}")
 
+    warning_path.unlink(missing_ok=True)
     published = [str(p) for p, keep in ((final_mp4, produce_final), (final_4k, produce_4k)) if keep]
     update_state(project, "DELIVER", "PASSED",
                  f"export_mode={mode}; all required deliverables published")

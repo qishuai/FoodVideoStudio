@@ -89,7 +89,7 @@ class TestInstruction(unittest.TestCase):
             "28 秒", "字号大", "开头标题字：红烧肉",
             "小红书", "抖音", "快手", "B站", "YouTube",
             "网页端", "抖音可用网页端定时发布", "小红书网页端",
-            "每条中间素材至少出现一次不许漏剪", "总时长必须接近目标",
+            "每条中间素材至少出现一次，不许漏剪", "总时长必须接近目标",
             "同一素材可以拆成多段凑时长", "逐句写明每句文案对齐",
         ):
             with self.subTest(needle=needle):
@@ -165,6 +165,7 @@ class TestGenerateProject(unittest.TestCase):
                 "subtitle_enabled": True,
                 "subtitle_size": "small",
                 "title_text": "家常红烧肉",
+                "allow_skip_sources": False,
                 "platforms": ["小红书", "抖音"],  # 按固定平台顺序规范化
                 "allow_failed_media": [],
             })
@@ -196,14 +197,19 @@ class TestGenerateProject(unittest.TestCase):
             with self.assertRaises(ValueError):  # 菜名空
                 desktop.generate_project(root, "  ", "2026-12-30", "hongshaorou",
                                          media, "一句文案", None)
-            with self.assertRaises(ValueError):  # 文案空
+            # 字幕可空：空文案不再报错（= 不要字幕）
+            folder = desktop.generate_project(root, "红烧肉", "2026-12-30", "hongshaorou",
+                                             media, "  \n\n", None)
+            self.assertEqual((folder / "copy.txt").read_text(encoding="utf-8").strip(), "")
+            with self.assertRaises(FileExistsError):  # 同名项目不覆盖
                 desktop.generate_project(root, "红烧肉", "2026-12-30", "hongshaorou",
                                          media, "  \n\n", None)
             with self.assertRaises(ValueError):  # 日期非法
                 desktop.generate_project(root, "红烧肉", "2026-13-40", "hongshaorou",
                                          media, "一句文案", None)
-            # 校验失败不应留下项目文件夹
-            self.assertFalse((root / "projects" / "2026-12-30_hongshaorou").exists())
+            # 校验失败的日期项目不应留下文件夹（同名项目是上面成功建的那个）
+            self.assertFalse((root / "projects" / "2026-13-40_hongshaorou").exists())
+            self.assertTrue((root / "projects" / "2026-12-30_hongshaorou").exists())
 
 
 class TestScanAndRestore(unittest.TestCase):
@@ -518,7 +524,7 @@ class TestEditProject(unittest.TestCase):
             self.assertEqual(saved["frozen_opening_sec"], 3)
             self.assertTrue((folder / "output" / "edit_plan.json").is_file())
             self.assertIn("plan_mode=rule", r["instruction"])
-            self.assertIn("每条中间素材至少出现一次不许漏剪", r["instruction"])
+            self.assertIn("每条中间素材至少出现一次，不许漏剪", r["instruction"])
 
     def make_double_numbered(self, root: Path):
         """存量双编号项目：01_01＿成品展示.mp4 这种修复前落盘的文件名。"""
@@ -733,9 +739,9 @@ class TestEditProject(unittest.TestCase):
                 self.assertIn(needle, desktop.PAGE_HTML)
             self.assertNotIn("重新生成指令</button>", desktop.PAGE_HTML)
 
-    def test_duration_default60_custom_clamped(self):
-        self.assertEqual(desktop.DEFAULT_SETTINGS["target_duration_sec"], 60)
-        self.assertEqual(desktop.normalize_settings({})["target_duration_sec"], 60)
+    def test_duration_default30_custom_clamped(self):
+        self.assertEqual(desktop.DEFAULT_SETTINGS["target_duration_sec"], 30)
+        self.assertEqual(desktop.normalize_settings({})["target_duration_sec"], 30)
         self.assertEqual(
             desktop.normalize_settings({"target_duration_sec": 100})
             ["target_duration_sec"], 100)
@@ -745,6 +751,7 @@ class TestEditProject(unittest.TestCase):
         self.assertEqual(
             desktop.normalize_settings({"target_duration_sec": 3})
             ["target_duration_sec"], 10)
+        self.assertIn(30, desktop.DURATIONS)
         self.assertIn(120, desktop.DURATIONS)
         self.assertIn('type="number" id="target_duration_sec"',
                       desktop.PAGE_HTML)
@@ -829,6 +836,92 @@ class TestEditProject(unittest.TestCase):
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["stages"]["ANALYSIS"]["status"], "PENDING")
             self.assertEqual(state["stages"]["DELIVER"]["status"], "PENDING")
+
+
+class TestQuickCut(unittest.TestCase):
+    """一键快剪：不要文案、1 条素材起、产物叫 quick_cut*.mp4 不冒充 final。"""
+
+    def make_root(self, tmp: Path) -> Path:
+        (tmp / "templates").mkdir(parents=True)
+        (tmp / "templates" / "TASK.template.md").write_text(
+            "# 本菜品特化任务\n\n- 菜名：\n- 项目日期：\n- 固定文案：copy.txt\n",
+            encoding="utf-8",
+        )
+        (tmp / "projects").mkdir()
+        return tmp
+
+    def make_media(self, tmp: Path, names: list[str]) -> list[Path]:
+        media_dir = tmp / "素材"
+        media_dir.mkdir(exist_ok=True)
+        files = []
+        for name in names:
+            path = media_dir / name
+            path.write_bytes(b"fake mp4, not a real video")
+            files.append(path)
+        return files
+
+    def test_validate_inputs_quick_cut_relaxes_copy_and_media(self):
+        media = ["a.mp4"]
+        errs = desktop.validate_inputs("红烧肉", "2026-12-31", "hongshaorou",
+                                       media, "", quick_cut=True)
+        self.assertFalse(any("文案" in e for e in errs), errs)
+        self.assertFalse(any("至少要 3 个" in e for e in errs), errs)
+        # 正式项目仍要求 3 条素材，但字幕可空（不再强制文案）
+        errs = desktop.validate_inputs("红烧肉", "2026-12-31", "hongshaorou",
+                                       media, "", quick_cut=False)
+        self.assertTrue(any("至少要 3 个" in e for e in errs), errs)
+        self.assertFalse(any("文案" in e for e in errs), errs)
+
+    def test_generate_quick_project_writes_marker_and_no_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_root(Path(td))
+            media = self.make_media(root, ["成品.mp4"])
+            folder = desktop.generate_project(
+                root, "快剪菜", "2026-12-31", "kuaijian", media, "",
+                {"grade_preset": "food"}, quick_cut=True)
+            copy_text = (folder / "copy.txt").read_text(encoding="utf-8")
+            self.assertTrue(all(line.startswith("#") or not line.strip()
+                                for line in copy_text.splitlines()), copy_text)
+            data = json.loads((folder / "project.json").read_text(encoding="utf-8"))
+            self.assertTrue(data["quick_cut"])
+            self.assertFalse(data["subtitle_enabled"])
+            self.assertEqual(data["grade_preset"], "food")
+
+    def test_normal_project_has_no_quick_cut_key(self):
+        data = desktop.build_project_json("红烧肉", "2026-12-31", None)
+        self.assertNotIn("quick_cut", data)
+        self.assertTrue(data["subtitle_enabled"])
+
+    def test_quick_cut_rejects_bad_arguments(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_root(Path(td))
+            media = self.make_media(root, ["成品.mp4"])
+            folder = desktop.generate_project(
+                root, "快剪菜", "2026-12-31", "kuaijian", media, "",
+                None, quick_cut=True)
+            with self.assertRaises(ValueError):
+                desktop.start_quick_cut(root, folder.name, preset="nope")
+            with self.assertRaises(ValueError):
+                desktop.start_quick_cut(root, folder.name, mode="8k")
+            with self.assertRaises(ValueError):
+                desktop.start_quick_cut(root, folder.name, audio="loud")
+            with self.assertRaises(ValueError):
+                desktop.start_quick_cut(root, "../escape")
+            with self.assertRaises(ValueError):
+                desktop.quick_cut_status(root, "no-such-job")
+
+    def test_quick_cut_api_rejects_unknown_folder(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_root(Path(td))
+            with self.assertRaises(ValueError):
+                desktop.handle_api(root, "quick_cut", {"folder": "不存在"})
+            with self.assertRaises(ValueError):
+                desktop.handle_api(root, "quick_cut_status", {"job_id": "x"})
+
+    def test_page_has_quick_cut_entry(self):
+        self.assertIn("只拼接 + 调色", desktop.PAGE_HTML)
+        self.assertIn("quickCutProject", desktop.PAGE_HTML)
+        self.assertIn("quick_cut_status", desktop.PAGE_HTML)
 
 
 if __name__ == "__main__":

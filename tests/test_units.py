@@ -411,13 +411,83 @@ class TestPlanModes(unittest.TestCase):
 
 class TestAuditRegressions(unittest.TestCase):
     def test_model_without_copy_blocked(self):
+        """字幕可空：没有 copy.txt 时 ANALYSIS 仍要求 visual_analysis.json。"""
         import pipeline
         with tempfile.TemporaryDirectory() as td:
             project = TestPlanModes()._project(Path(td), "model")
             (project / "copy.txt").unlink()
             for stage in ("ENV", "MEDIA", "FRAMES"):
                 common.update_state(project, stage, "PASSED", "test setup")
+            # 阻塞原因只剩「没写 visual_analysis.json」，不再是因为缺文案
             self.assertEqual(pipeline.run_stage(project, "ANALYSIS"), 1)
+            state = json.loads((project / "work" / "state.json").read_text(encoding="utf-8"))
+            note = state["stages"]["ANALYSIS"].get("note") or ""
+            self.assertIn("visual_analysis.json", note)
+            self.assertNotIn("copy.txt", note)
+
+    def test_model_without_copy_passes_when_plan_has_no_subtitle(self):
+        """字幕可空：无 copy.txt + 计划不带 subtitle_text → ANALYSIS/PLAN 通过。"""
+        import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            project = TestPlanModes()._project(Path(td), "model")
+            (project / "copy.txt").unlink()
+            for stage in ("ENV", "MEDIA", "FRAMES"):
+                common.update_state(project, stage, "PASSED", "test setup")
+            (project / "work" / "visual_analysis.json").write_text(json.dumps(
+                {"clips": [{"source": n, "description": "shot"} for n in
+                           ("01_open.mp4", "02_step.mp4", "03_close.mp4")]}),
+                encoding="utf-8")
+            self.assertEqual(pipeline.run_stage(project, "ANALYSIS"), 0)
+            plan = TestPlanModes()._model_plan(subtitle="")
+            (project / "output" / "edit_plan.json").write_text(
+                json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(pipeline.run_stage(project, "PLAN"), 0)
+            self.assertEqual(common.plan_mode(project), "rule")
+            frozen = (project / "copy.txt").read_text(encoding="utf-8")
+            self.assertIn("02_step.mp4 | 5.000-7.000 |", frozen)
+            self.assertFalse((project / "copy.original.txt").exists())
+
+    def test_model_plan_with_subtitle_but_no_copy_still_blocked(self):
+        """模型自创字幕仍然必须拦下：计划带 subtitle_text 但没有 copy.txt。"""
+        import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            project = TestPlanModes()._project(Path(td), "model")
+            (project / "copy.txt").unlink()
+            for stage in ("ENV", "MEDIA", "FRAMES"):
+                common.update_state(project, stage, "PASSED", "test setup")
+            (project / "work" / "visual_analysis.json").write_text(json.dumps(
+                {"clips": [{"source": n, "description": "shot"} for n in
+                           ("01_open.mp4", "02_step.mp4", "03_close.mp4")]}),
+                encoding="utf-8")
+            self.assertEqual(pipeline.run_stage(project, "ANALYSIS"), 0)
+            (project / "output" / "edit_plan.json").write_text(
+                json.dumps(TestPlanModes()._model_plan(), ensure_ascii=False),
+                encoding="utf-8")
+            self.assertEqual(pipeline.run_stage(project, "PLAN"), 1)
+
+    def test_allow_skip_sources_lets_model_drop_a_middle_source(self):
+        """allow_skip_sources=true 时允许整条丢弃中间素材。"""
+        with tempfile.TemporaryDirectory() as td:
+            project = TestPlanModes()._project(Path(td), "model")
+            # 排在 02_step 之前的中间素材（不能放最后，否则会变成结尾素材）
+            (project / "input" / "original" / "02_extra.mp4").write_bytes(b"fake")
+            plan = TestPlanModes()._model_plan()
+            # 默认严格：多出来的中间素材没用上 → 报错
+            errors = common.validate_model_plan(plan, project, ["第一步"])
+            self.assertTrue(any("skips middle source" in e for e in errors), errors)
+            # 打开开关后同一份计划通过
+            (project / "project.json").write_text(json.dumps(
+                {"audio_mode": "muted", "target_duration_sec": 8.0,
+                 "plan_mode": "model", "allow_skip_sources": True}), encoding="utf-8")
+            self.assertEqual(common.validate_model_plan(plan, project, ["第一步"]), [])
+
+    def test_allow_skip_sources_must_be_bool(self):
+        with tempfile.TemporaryDirectory() as td:
+            project = TestPlanModes()._project(Path(td), "model")
+            (project / "project.json").write_text(json.dumps(
+                {"plan_mode": "model", "allow_skip_sources": "yes"}), encoding="utf-8")
+            errors = common.validate_project_settings(project)
+            self.assertTrue(any("allow_skip_sources" in e for e in errors), errors)
 
     def test_xfade_injection_rejected(self):
         with tempfile.TemporaryDirectory() as td:
