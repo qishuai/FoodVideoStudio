@@ -62,6 +62,7 @@
   （开头=第一个素材、结尾=最后一个素材、中间按编号顺序、每条中间素材至少出现一次不许漏剪、
   每段0.8-3.5秒、speed 0.5-2.0、有文案时 subtitle_text 必须与 copy.txt 逐字一致且顺序相同、
   无文案时任何 clip 不得写 subtitle_text、
+  同一素材的片段不得重叠（>0.3 秒视为同一段画面重复使用）、
   总时长在 target_duration_sec ±2 秒内，同一素材可拆多段凑时长），PLAN 阶段代码强制校验，越界直接 FAILED。
   **`project.json` 的 `allow_skip_sources=true` 时放开「每条中间素材至少出现一次」**，
   允许模型整条丢弃拍得不好的中间素材；开头/结尾/编号顺序仍强制。默认 false。
@@ -72,6 +73,9 @@
   文案由用户写在项目 `copy.txt`（一行一条，可绑定素材和精确时间），`scripts/generate_plan.py` 按规则生成 edit_plan，
   字幕绑在镜头上自动算时间。rule 模式下模型不得改文案、不得增删镜头、不得临场决定顺序和时长；
   model 模式下模型只能在上述护栏内选镜，同样不得改文案。copy.txt 没有文案行是允许的（字幕可空）。
+- 人工确认锁定：桌面端「确认并锁定」会写 `work/shot_plan.locked.json`（含 edit_plan 哈希）。该文件存在时
+  模型不得改写 `output/edit_plan.json`，PLAN 发现哈希不一致直接 BLOCKED；此时直接跑 PLAN 冻结即可。
+  要改回模型选镜，先删除 `work/shot_plan.locked.json`（或在桌面端重新确认覆盖）。
 - 色彩：输出固定 SDR BT.709 limited range 并写色彩标签；HDR/BT.2020 素材（小米 4K HDR）用 zscale+tonemap 转 SDR，
   ffmpeg 缺 zscale 时渲染直接失败报错，禁止输出发灰成片。旋转信息显式 transpose 处理。
 - 音量：retain 模式每段 loudnorm 到 -16 LUFS / 真峰值 -1.5dB，QC 检查峰值。

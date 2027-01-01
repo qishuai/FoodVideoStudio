@@ -18,12 +18,14 @@ from fvs_common import (
     read_json,
     resolve_project,
     run_cmd,
+    safe_float,
     safe_rmtree as _safe_rmtree,
     update_state,
     utc_now_iso,
     validated_tool,
     write_json,
 )
+from shot_screen import candidate_timestamps_for_profile, screen_clip
 
 
 def _sample_timestamps(duration: float, interval: float, min_n: int, max_n: int) -> list[float]:
@@ -34,6 +36,48 @@ def _sample_timestamps(duration: float, interval: float, min_n: int, max_n: int)
         return [round(duration / 2.0, 3)]
     step = duration / (count + 1)
     return [round(step * (i + 1), 3) for i in range(count)]
+
+
+def _merge_ts(points: list[float], tol: float = 0.15) -> list[float]:
+    out: list[float] = []
+    for p in sorted(points):
+        if not out or abs(p - out[-1]) > tol:
+            out.append(round(p, 3))
+    return out
+
+
+def _frame_targets(timestamps: list[float], fps: float) -> list[tuple[int, float]]:
+    """Map requested timestamps to (frame_index, exact_frame_time) pairs.
+
+    Frames are selected by index in the extraction pass, so the label written
+    next to each image is the frame's real time (idx / fps), never a guess.
+    """
+    targets: dict[int, float] = {}
+    for ts in timestamps:
+        idx = max(0, int(round(ts * fps)))
+        if idx not in targets:
+            targets[idx] = round(idx / fps, 3)
+    return sorted(targets.items())
+
+
+def _hdr_to_sdr_filter() -> str:
+    """HDR (PQ/HLG) -> SDR BT.709 tone-map chain used for extracted frames."""
+    return ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+
+
+def _batch_filter(select_expr: str, is_hdr: bool, thumb_w: int) -> str:
+    """Filter chain for batched frame extraction.
+
+    select runs FIRST so only the chosen frames are tone-mapped/scaled; a 4K
+    HDR source would otherwise be tone-mapped at full resolution for every
+    frame just to keep a handful of thumbnails (same output, several times
+    faster)."""
+    parts = [f"select={select_expr}"]
+    if is_hdr:
+        parts.append(_hdr_to_sdr_filter())
+    parts.append(f"scale={thumb_w}:-2")
+    return ",".join(parts)
 
 
 def _drawtext_escape(text: str) -> str:
@@ -100,7 +144,11 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
                  and 64 <= thumb_w <= 1920 and 1 <= cols <= 12 and cols <= max_tiles <= 400)
     from fvs_common import plan_mode
 
-    if plan_mode(project) == "model":
+    try:
+        mode = plan_mode(project)
+    except ValueError:
+        mode = "model"
+    if mode == "model":
         # Denser sampling so the agent can locate action timestamps precisely.
         interval = min(interval, 0.5)
         max_n = max(max_n, 24)
@@ -173,6 +221,7 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
     frames_by_clip: list[list[tuple[Path, str]]] = []
     errors: list[dict[str, str]] = []
     attempted = 0
+    screen_profiles: list[dict[str, Any]] = []
 
     for clip_idx, (rec, src) in enumerate(zip(valid_files, sources), start=1):
         duration = float(rec.get("duration_sec") or 0.0)
@@ -185,38 +234,63 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
         transfer = str(video_info.get("color_transfer") or "")
         is_hdr = transfer in {"smpte2084", "arib-std-b67"}
         clip_frames: list[tuple[Path, str]] = []
-        timestamps = _sample_timestamps(duration, interval, min_n, max_n)
+
+        # Local screening (one decode pass) -> adaptive candidate timestamps.
+        # Falls back to fixed grid if screening is disabled or fails.
+        # rule mode does not use frame positions (plan is deterministic), so
+        # screening there would only double the decode cost for nothing.
+        sc_enabled = bool((cfg.get("shot_screen") or {}).get("enabled", True))
+        if sc_enabled and duration > 0 and mode != "rule":
+            try:
+                profile = screen_clip(ffmpeg, src, duration, is_hdr, cfg, log_file)
+                timestamps = candidate_timestamps_for_profile(
+                    profile, cfg, base_interval=interval, min_frames=min_n,
+                    max_frames=max_n)
+                if profile.stats.get("screening_ok", 0.0) < 1.0:
+                    errors.append({"source": src.name, "time_sec": "-",
+                                   "error": "shot_screen failed; fell back to fixed grid"})
+                # honour model-mode density floor (already capped by max_frames)
+                if mode == "model" and len(timestamps) < min_n:
+                    ts_fixed = _sample_timestamps(duration, min(interval, 0.5),
+                                                  min_n, max_n)
+                    timestamps = _merge_ts(timestamps + ts_fixed)[:max_n]
+                profile.candidate_timestamps = timestamps
+                screen_profiles.append(profile.to_dict())
+            except Exception as exc:  # screening must never break FRAMES
+                errors.append({"source": src.name, "time_sec": "-",
+                               "error": f"shot_screen failed: {exc}"})
+                timestamps = _sample_timestamps(duration, interval, min_n, max_n)
+        else:
+            timestamps = _sample_timestamps(duration, interval, min_n, max_n)
         extracted: list[dict[str, Any]] = []
 
-        # Batch extraction: extract all timestamps for a clip in a single
-        # ffmpeg process (fps filter) to avoid spawning dozens of processes.
+        # Batch extraction: one ffmpeg process selects the exact frames by
+        # frame index (select=eq(n,..)+..) with -fps_mode passthrough, so the
+        # image at each position really is the frame at that timestamp. The
+        # old fps= filter resampled to a uniform grid and mislabelled every
+        # frame whenever the timestamp list was not uniform.
         # Falls back to per-timestamp seek only if batch fails or under-produces.
+        fps = safe_float(video_info.get("fps")) or 0.0
         batch_ok = False
-        if duration > 0 and len(timestamps) >= 2:
-            vf_parts = []
-            if is_hdr:
-                vf_parts.append(
-                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-                )
-            sample_fps = len(timestamps) / max(duration, 0.1)
-            vf_parts.append(f"fps={sample_fps:.6f}")
-            vf_parts.append(f"scale={thumb_w}:-2")
+        targets: list[tuple[int, float]] = []
+        if duration > 0 and len(timestamps) >= 2 and fps > 0:
+            targets = _frame_targets(timestamps, fps)
+            select_expr = "+".join(f"eq(n\\,{n})" for n, _ in targets)
             map_args = ["-map", f"0:{stream_index}"] if isinstance(stream_index, int) else ["-map", "0:v:0"]
             batch_pattern = clip_dir / "b_%03d.jpg"
             cmd_batch = [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(src), *map_args,
-                "-vf", ",".join(vf_parts),
-                "-frames:v", str(len(timestamps)),
+                "-vf", _batch_filter(select_expr, is_hdr, thumb_w),
+                "-fps_mode", "passthrough",
+                "-frames:v", str(len(targets)),
                 "-q:v", "4", str(batch_pattern),
             ]
             res_batch = run_cmd(cmd_batch, log_file=log_file, timeout=180)
             batch_files = sorted(clip_dir.glob("b_*.jpg"))
-            if res_batch.returncode == 0 and len(batch_files) >= max(1, int(len(timestamps) * 0.8)):
+            if res_batch.returncode == 0 and len(batch_files) == len(targets):
                 batch_ok = True
-                for idx, bimg in enumerate(batch_files[: len(timestamps)], start=1):
-                    ts = timestamps[idx - 1]
+                for idx, (bimg, (_, ts)) in enumerate(zip(batch_files, targets), start=1):
                     out_img = clip_dir / f"f_{idx:02d}_{ts:06.2f}s.jpg"
                     bimg.replace(out_img)
                     extracted.append({"time_sec": ts, "path": str(out_img)})
@@ -236,10 +310,7 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
                 if is_hdr:
                     # Tone-map HDR frames; raw PQ JPEGs look washed out and the
                     # agent misjudges the shot.
-                    vf_parts.append(
-                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                        "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-                    )
+                    vf_parts.append(_hdr_to_sdr_filter())
                 vf_parts.append(f"scale={thumb_w}:-2")
                 map_args = ["-map", f"0:{stream_index}"] if isinstance(stream_index, int) else ["-map", "0:v:0"]
                 cmd = [
@@ -281,6 +352,8 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
 
         manifest_clips.append(
             {
+                "index": clip_idx,
+                "source": rec["filename"],
                 "filename": rec["filename"],
                 "duration_sec": duration,
                 "frame_count": len(extracted),
@@ -334,6 +407,7 @@ def run_frames(project: Path, config_path: Path | None = None) -> int:
         "contact_sheet_error": sheet_err,
         "errors": errors,
         "clips": manifest_clips,
+        "shot_screen": screen_profiles,
     }
     write_json(dirs["work"] / "frames_manifest.json", manifest)
 

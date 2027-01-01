@@ -17,8 +17,16 @@
 
 ## 阶段 3：FRAMES
 按镜头/时间间隔抽取代表帧，必要时抽取关键动作前后帧；生成联系表。
-产物：`work/frames/`、`work/contact_sheet.jpg`。
-门禁：抽帧覆盖所有素材，抽帧失败有日志。
+- `model` 模式：先跑一次本地初筛（`scripts/shot_screen.py`：blackdetect / freezedetect / signalstats /
+  scdet，单次解码、降采样分析）得到黑场、冻结、过曝/欠曝区间和场景切点，再据此生成自适应时间戳
+  （场景切点附近加密、长冻结段稀疏、黑场跳过、首尾端点避开黑场）；`rule` 模式不跑初筛。
+- 抽帧按帧号 `select=eq(n,..)` 精确取帧（`-fps_mode passthrough`），`time_sec` 是帧的真实时间
+  （`帧号/fps`），文件名与联系表标签同源，不允许用均匀 fps 重采样再贴自适应标签。
+- 解码次数：`model` 模式下每条素材共解码 2 次（初筛 1 次 + 抽帧 1 次；`rule` 模式只抽帧 1 次）。
+  HDR 素材 `select`/`scale` 放在 `tonemap` 之前，只对选中帧做色调映射。
+- 抽帧记录写入 `work/frames_manifest.json`（含 `clips[].source/index` 与 `shot_screen` 初筛档案）。
+产物：`work/frames/`、`work/contact_sheet.jpg`、`work/frames_manifest.json`。
+门禁：抽帧覆盖所有素材，抽帧失败有日志；初筛失败自动回退固定栅格并记录 errors，不阻断 FRAMES。
 
 ## 阶段 4：ANALYSIS（按 plan_mode 分述）
 - `model`（默认）：不可跳过。模型逐个素材分析可见内容、动作、食材、镜头质量、制作顺序，
@@ -26,8 +34,27 @@
   对齐的素材、动作与秒数依据。音频存在时，先区分人声与环境声。
 - `rule`：跳过视觉分析（pipeline 直接 PASSED 并注明）；无 copy.txt 时走「中间素材等分」，同样确定性。
 - 字幕可空：copy.txt 没有文案行时 model 模式不再 BLOCKED，模型只按画面选镜，计划里不得出现 subtitle_text。
-产物：`work/visual_analysis.json`、`work/audio_analysis.json`（如适用）。
+产物：`work/visual_analysis.json`、`work/audio_analysis.json`（如适用）；
+`work/shot_candidates.json`（按评分排序的候选镜头，带 `id`/`manifest_sig`，仅供参考；
+本地无 AI 时按 clarity/stability/action_completeness/appeal 4 维评分，step_value、diversity
+只在模型回填 `observations` 后才有值）、`work/ai_task_package.json`（给模型看的逐帧清单：
+`candidate_id` + 路径 + 时间戳 + 评分维度 + 回填格式 `output_schema`）。
 门禁：事实、推断和未知项分开记录；`visual_analysis.json` 必须有逐镜头 source+description，pipeline 做内容校验。
+AI 评分回填（可选第二遍，非自动）：模型按 `ai_task_package.json` 的 `output_schema` 把每帧评分写进
+`work/visual_analysis.json` 的 `clips[].observations[]`（`time_sec` 与帧一致，±0.5s 对齐，字段
+clarity/appeal/stability/action_completeness/step_value/diversity/narrative_stage），再重跑 ANALYSIS
+候选才按 AI 评分重排；未回填时只用本地 4 维，不阻塞流程。
+
+人工确认（可选，`桌面端.py` 的「候选镜头确认」）：桌面端默认只选中一份已满足护栏的推荐方案
+（首尾素材各一段、每条中间素材至少一次、不重叠、总时长 target±2 秒、有文案时中间段数=文案句数），
+其余候选在「已删除」里可一键恢复；列表按素材编号和时间排序。用户在桌面端删除/恢复/排序/调整候选的
+起止时间，保存到 `work/shot_choices.json`（记录 `candidates_sig`）。点「确认并锁定」后
+`scripts/apply_shot_choices.py` 把选择落成 `output/edit_plan.json` 并过同一套 model 护栏
+（首尾素材、编号顺序、每条中间素材至少一次、每段 0.8–3.5 秒、总时长 target±2 秒、同素材两段重叠
+超过 0.3 秒直接拒绝；有文案时文案按顺序绑到中间片段），同时写锁定 `work/shot_plan.locked.json`。
+护栏不满足会明确报错、不写计划；候选重新生成或 FRAMES 重跑后旧选择失效（指纹不匹配拒绝应用）。
+锁定文件存在时，`PLAN` 校验 `output/edit_plan.json` 与锁定哈希一致，模型改写过的计划直接 BLOCKED，
+人工确认结果不会被覆盖；要改回模型选镜先删除 `work/shot_plan.locked.json`。
 
 ## 阶段 5：PLAN（按 plan_mode 分述）
 - `model`（默认）：模型根据 TASK、copy.txt 固定文案和阶段 4 的分析写 `output/edit_plan.json`，

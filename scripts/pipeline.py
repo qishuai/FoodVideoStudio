@@ -98,6 +98,40 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
         errors = validate_visual_analysis(data, project)
         if errors:
             return _fail(project, stage, "; ".join(errors[:8]))
+        # Auto-generate shot_candidates.json (advisory, not gate-keeping) so
+        # the user sees ranked candidates with per-dimension scores.
+        try:
+            import hashlib
+
+            from shot_scoring import (DEFAULT_WEIGHTS, build_ai_task_package,
+                                      build_candidates, narrative_coverage)
+            from fvs_common import load_config
+            cfg = load_config(config_path)
+            weights = dict(DEFAULT_WEIGHTS)
+            weights.update(cfg.get("scoring") or {})
+            manifest_path = project / "work" / "frames_manifest.json"
+            if manifest_path.exists():
+                manifest = read_json(manifest_path)
+                cands = build_candidates(manifest, data, weights)
+                try:
+                    top_n = int(weights.get("top_n_shots", 8))
+                except (TypeError, ValueError):
+                    top_n = 8
+                cov = narrative_coverage(cands, top_n=top_n)
+                manifest_sig = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                write_json(project / "work" / "shot_candidates.json", {
+                    "weights": weights,
+                    "manifest_sig": manifest_sig,
+                    "total_candidates": len(cands),
+                    "all_candidates": [c.to_dict() for c in cands],
+                    "coverage": cov,
+                })
+                build_ai_task_package(
+                    manifest, project / "work" / "ai_task_package.json", weights)
+                print(f"[ANALYSIS] shot_candidates.json generated "
+                      f"(candidates={len(cands)}, stages={len(cov['stages_covered'])})")
+        except Exception as exc:  # advisory only; never block ANALYSIS
+            print(f"[ANALYSIS] shot_scoring skipped: {exc}")
         update_state(project, "ANALYSIS", "PASSED", "work/visual_analysis.json validated")
         print("[ANALYSIS] PASSED (visual_analysis.json validated)")
         return 0
@@ -132,6 +166,23 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
         plan_data, err = read_json_checked(plan_path)
         if err:
             return _fail(project, stage, err)
+        if mode == "model" and not generated:
+            # A human-confirmed plan is locked (work/shot_plan.locked.json):
+            # a model-mode plan written over it must not silently replace it.
+            import hashlib as _hashlib
+
+            lock_file = project / "work" / "shot_plan.locked.json"
+            if lock_file.is_file():
+                lock = read_json(lock_file, {})
+                expected = lock.get("plan_sha256") if isinstance(lock, dict) else None
+                actual = _hashlib.sha256(plan_path.read_bytes()).hexdigest()
+                if expected and expected != actual:
+                    return _blocked(
+                        project, stage,
+                        "output/edit_plan.json 与人工确认时的锁定记录不一致"
+                        "（work/shot_plan.locked.json）：人工确认的方案不允许被模型改写。"
+                        "请恢复人工确认生成的 edit_plan（重新在桌面端点「确认并锁定」），"
+                        "或删除 work/shot_plan.locked.json 后改用模型选镜")
         errors = validate_edit_plan(plan_data, project)
         if not errors and not generated:
             # Guardrails apply in both modes: an existing/hand-written plan

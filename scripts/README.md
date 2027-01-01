@@ -8,7 +8,10 @@
 - `scripts/fvs_common.py`：公共工具（配置、状态记录、FFprobe、`parse_copy`、SRT/ASS、路径与链接安全校验 `is_link`/`safe_rmtree`、`config_sha256`）
 - `scripts/stage_env.py`：阶段 `ENV` —— 检查 Python/FFmpeg/FFprobe 并执行真实 H.264 试编码 → `work/environment.json`
 - `scripts/stage_media.py`：阶段 `MEDIA` —— 只读扫描 `input/original/` → `work/media_inventory.json`
-- `scripts/stage_frames.py`：阶段 `FRAMES` —— 抽取代表帧并生成 `work/contact_sheet.jpg` → `work/frames_manifest.json`
+- `scripts/stage_frames.py`：阶段 `FRAMES` —— 本地初筛 + 自适应时间戳 + 按帧号精确抽帧并生成 `work/contact_sheet.jpg` → `work/frames_manifest.json`（含 `shot_screen` 档案）
+- `scripts/shot_screen.py`：本地初筛（单次解码：blackdetect/freezedetect/signalstats/scdet，降采样分析；解析真实 ffmpeg 输出）
+- `scripts/shot_scoring.py`：候选镜头评分（本地 4 维 clarity/stability/action_completeness/appeal；模型回填 `observations` 后叠加 step_value/diversity；重复/同素材重叠标记、叙事覆盖、默认推荐方案 `recommend_selection`、AI 任务包）
+- `scripts/apply_shot_choices.py`：把桌面端确认的 `work/shot_choices.json` 落成 `output/edit_plan.json`（过 model 护栏 + 同素材重叠校验 + 清单指纹校验），写锁定 `work/shot_plan.locked.json`
 - `scripts/stage_subtitles.py`：阶段 `SUBTITLES` —— 校验 `work/subtitle_evidence.json`（拦截缺失证据、纯 `INFERENCE`、低置信度 `<0.60`、`needs_user_confirmation=true`）并生成/验证 `output/subtitles.srt` → `work/subtitle_review.json`
 - `scripts/stage_render.py`：阶段 `RENDER` —— 根据 `edit_plan.json` 裁切、9:16 适配（`cover` / `blur-pad`）、调色、变速、转场（`cut` / `fade` / `xfade`+`acrossfade`）、SRT→临时 ASS 硬烧录（支持 `title_text` 开头标题字与 `subtitle_size` 字号）；`muted` 去音轨 / `retain` 保留原声 AAC；中间段近无损，无论是否烧字幕最终均按最终质量 + `minrate` 重编码；记录指纹到 `work/render_meta.json` → `work/rendered_candidate.mp4`
 - `scripts/stage_qc.py`：阶段 `QC` —— 完整解码、音轨模式、分辨率/帧率/编码/码率下限、时长范围、黑屏/静帧、字幕时间戳、渲染指纹新鲜度、视觉签核（`work/visual_qc_review.json`）、抽查截图 `work/qc_frames/` → `output/validation_report.json`

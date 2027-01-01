@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -1491,6 +1493,9 @@ def save_project(root: str | Path, folder: str,
         edit_plan = project / "output" / "edit_plan.json"
         if edit_plan.is_file():
             edit_plan.unlink()
+        lock_file = project / "work" / "shot_plan.locked.json"
+        if lock_file.is_file():
+            lock_file.unlink()
         # 同步失效流水线状态，避免文案/素材已改但 state.json 仍显示 DELIVER PASSED。
         if (project / "work" / "state.json").is_file():
             try:
@@ -1558,6 +1563,228 @@ def save_project(root: str | Path, folder: str,
         "projects": _project_payload(root),
         "hidden_projects": _hidden_payload(root),
     }
+
+
+# ---------------------------------------------------------------------------
+# 人工确认选镜：读取 work/shot_candidates.json，允许用户删除/恢复/排序/
+# 调整时间，保存到 work/shot_choices.json（不覆盖 edit_plan.json）。
+# ---------------------------------------------------------------------------
+
+def _shot_file_sig(path: Path) -> str:
+    """sha256 of shot_candidates.json: choices are bound to this snapshot."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _source_durations(project: Path) -> dict[str, float]:
+    inv = json.loads((project / "work" / "media_inventory.json").read_text(encoding="utf-8-sig")) \
+        if (project / "work" / "media_inventory.json").is_file() else {}
+    out: dict[str, float] = {}
+    for rec in (inv.get("files") or []) if isinstance(inv, dict) else []:
+        if isinstance(rec, dict) and rec.get("filename") and rec.get("duration_sec") is not None:
+            try:
+                out[str(rec["filename"])] = float(rec["duration_sec"])
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _scripts_module(name: str):
+    scripts_dir = Path(__file__).resolve().parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import importlib
+    return importlib.import_module(name)
+
+
+def _source_order(project: Path) -> list[str]:
+    """Input sources in filename order (same order the plan guardrails use)."""
+    try:
+        common = _scripts_module("fvs_common")
+        names = [p.name for p in sorted(common.usable_input_videos(project),
+                                        key=lambda x: common._numeric_sort_key(x.name))]
+        if names:
+            return names
+    except Exception:
+        pass
+    return list(_source_durations(project).keys())
+
+
+def _recommended_choices(project: Path, candidates: list[dict[str, Any]],
+                         source_order: list[str]) -> dict[str, Any]:
+    """Default selection that satisfies the model-plan guardrails."""
+    try:
+        scoring = _scripts_module("shot_scoring")
+        apply_mod = _scripts_module("apply_shot_choices")
+        settings = _read_project_json(project)
+        target = settings.get("target_duration_sec")
+        try:
+            target = float(target) if target is not None else 28.0
+        except (TypeError, ValueError):
+            target = 28.0
+        try:
+            tol = float(settings.get("duration_tolerance_sec", 2.0))
+        except (TypeError, ValueError):
+            tol = 2.0
+        copy_count = len(apply_mod.copy_lines(project))
+        ids, reason = scoring.recommend_selection(
+            candidates, source_order, target, tolerance=tol,
+            copy_count=copy_count,
+            allow_skip=bool(settings.get("allow_skip_sources")))
+        return {"order": ids or [], "reason": reason, "copy_count": copy_count}
+    except Exception as exc:  # recommendation is advisory; never block the panel
+        return {"order": [], "reason": f"无法生成默认方案：{exc}", "copy_count": 0}
+
+
+def shot_candidates_get(root: str | Path, folder: str) -> dict[str, Any]:
+    """返回候选镜头列表 + 用户已保存的人工选择 + 缩略图相对路径。"""
+    project = resolve_project_folder(root, folder)
+    sc_path = project / "work" / "shot_candidates.json"
+    choices_path = project / "work" / "shot_choices.json"
+    candidates: dict[str, Any] = {"all_candidates": [], "coverage": {}, "weights": {}}
+    if sc_path.is_file():
+        try:
+            candidates = json.loads(sc_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            candidates = {"all_candidates": [], "coverage": {}, "weights": {}}
+    choices: dict[str, Any] = {"kept": [], "removed": [], "order": [],
+                               "time_overrides": {}, "confirmed": False}
+    if choices_path.is_file():
+        try:
+            choices = json.loads(choices_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    sig = _shot_file_sig(sc_path)
+    frames_dir = (project / "work" / "frames").resolve()
+    all_cands: list[dict[str, Any]] = []
+    for c in candidates.get("all_candidates") or []:
+        if not isinstance(c, dict):
+            continue
+        c["id"] = str(c.get("id") or f"{c.get('source', '')}@{c.get('start_sec', 0)}")
+        try:
+            c["thumb_rel"] = Path(str(c.get("thumbnail") or "")).resolve().relative_to(frames_dir).as_posix()
+        except (ValueError, OSError):
+            c["thumb_rel"] = ""
+        all_cands.append(c)
+    source_order = _source_order(project)
+    recommended = _recommended_choices(project, all_cands, source_order)
+    return {"candidates": candidates, "choices": choices,
+            "candidates_sig": sig,
+            "choices_stale": bool(choices.get("candidates_sig")) and choices.get("candidates_sig") != sig,
+            "has_saved_choices": choices_path.is_file(),
+            "source_order": source_order,
+            "recommended": recommended,
+            "durations": _source_durations(project),
+            "folder": project.name}
+
+
+def shot_candidates_save(root: str | Path, folder: str,
+                         payload: dict[str, Any]) -> dict[str, Any]:
+    """保存用户对候选镜头的人工选择（不渲染、不自动生成 edit_plan）。
+
+    校验：键必须属于当前候选；起止时间必须是有限数字、0 <= start < end <=
+    素材时长、时长在 0.8-3.5 秒护栏内。非法输入抛 ValueError（API 返回 400）。
+    """
+    project = resolve_project_folder(root, folder)
+    sc_path = project / "work" / "shot_candidates.json"
+    choices_path = project / "work" / "shot_choices.json"
+    candidates: list[dict[str, Any]] = []
+    if sc_path.is_file():
+        try:
+            data = json.loads(sc_path.read_text(encoding="utf-8-sig"))
+            candidates = [c for c in (data.get("all_candidates") or []) if isinstance(c, dict)]
+        except (OSError, json.JSONDecodeError):
+            candidates = []
+    known = {str(c.get("id") or f"{c.get('source', '')}@{c.get('start_sec', 0)}"): c
+             for c in candidates}
+    durations = _source_durations(project)
+
+    def _id_list(value: Any, field: str) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"{field} 必须是列表")
+        out = [str(k) for k in value]
+        if known:
+            unknown = [k for k in out if k not in known]
+            if unknown:
+                raise ValueError(f"{field} 引用了不存在的候选：{unknown[0]}（候选已更新，请刷新）")
+        return out
+
+    kept = _id_list(payload.get("kept"), "kept")
+    removed = _id_list(payload.get("removed"), "removed")
+    order = _id_list(payload.get("order"), "order")
+    raw_overrides = payload.get("time_overrides") or {}
+    if not isinstance(raw_overrides, dict):
+        raise ValueError("time_overrides 必须是对象")
+    time_overrides: dict[str, dict[str, float]] = {}
+    for key, v in raw_overrides.items():
+        key = str(key)
+        if not isinstance(v, dict):
+            raise ValueError(f"{key} 的时间设置格式不对")
+        if known and key not in known:
+            raise ValueError(f"time_overrides 引用了不存在的候选：{key}")
+        try:
+            start = float(v.get("start"))
+            end = float(v.get("end"))
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} 的起止时间必须是数字")
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise ValueError(f"{key} 的起止时间必须是有限数字")
+        if start < 0 or end <= start:
+            raise ValueError(f"{key} 的时间范围不合法：{start}-{end}（需要 0 <= start < end）")
+        dur = durations.get(str((known.get(key) or {}).get("source") or ""))
+        if dur is not None and end > dur + 0.05:
+            raise ValueError(f"{key} 的结束时间 {end:.2f}s 超过素材时长 {dur:.2f}s")
+        length = end - start
+        if not 0.8 <= length <= 3.5:
+            raise ValueError(f"{key} 时长 {length:.2f}s 不在 0.8-3.5 秒护栏内")
+        time_overrides[key] = {"start": round(start, 3), "end": round(end, 3)}
+    # 同素材的两段不能重叠（否则成片重复同一段画面）。用调整后的实际起止时间判断。
+    # 草稿（confirmed=false）允许先保存；确认锁定和 apply 时强制校验。
+    confirmed = bool(payload.get("confirmed"))
+    effective_kept = kept if kept else [k for k in known if k not in set(removed)]
+    if confirmed and known and effective_kept:
+        scoring = _scripts_module("shot_scoring")
+        windows: list[dict[str, Any]] = []
+        for cid in effective_kept:
+            c = known.get(cid) or {}
+            ov = time_overrides.get(cid) or {}
+            windows.append({
+                "id": cid, "source": str(c.get("source") or ""),
+                "start_sec": ov.get("start", c.get("start_sec")),
+                "end_sec": ov.get("end", c.get("end_sec")),
+            })
+        overlaps = scoring.find_overlapping_pairs(windows)
+        if overlaps:
+            a, b, overlap = overlaps[0]
+            raise ValueError(
+                f"{a['id']} 与 {b['id']} 在素材 {a['source']} 上重叠 {overlap:.2f}s；"
+                "同一素材不能重复使用同一段画面，请删掉其中一个或调整起止时间")
+    choices = {
+        "kept": kept, "removed": removed, "order": order,
+        "time_overrides": time_overrides,
+        "confirmed": confirmed,
+        "candidates_sig": _shot_file_sig(sc_path),
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    choices_path.parent.mkdir(parents=True, exist_ok=True)
+    choices_path.write_text(json.dumps(choices, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+    return {"ok": True, "choices": choices, "folder": project.name}
+
+
+def shot_choices_apply(root: str | Path, folder: str) -> dict[str, Any]:
+    """把已确认的人工选择落成 output/edit_plan.json（过同一套剪辑护栏）。"""
+    project = resolve_project_folder(root, folder)
+    scripts_dir = Path(__file__).resolve().parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import apply_shot_choices  # type: ignore
+    out = apply_shot_choices.apply_shot_choices(project)
+    return {"ok": True, "plan_path": str(out), "folder": project.name}
 
 
 # ---------------------------------------------------------------------------
@@ -1733,6 +1960,12 @@ def handle_api(root: Path, action: str, payload: dict[str, Any]) -> dict[str, An
         return project_detail(root, str(payload.get("folder") or ""))
     if action == "save_project":
         return save_project(root, str(payload.get("folder") or ""), payload)
+    if action == "shot_candidates":
+        return shot_candidates_get(root, str(payload.get("folder") or ""))
+    if action == "save_shot_choices":
+        return shot_candidates_save(root, str(payload.get("folder") or ""), payload)
+    if action == "apply_shot_choices":
+        return shot_choices_apply(root, str(payload.get("folder") or ""))
     if action in ("instruction", "open"):
         folder = resolve_project_folder(root, str(payload.get("folder") or ""))
         if action == "instruction":
@@ -1852,7 +2085,19 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <textarea id="instruction" readonly></textarea>
 <div class="row" style="margin-top:10px"><button onclick="copyInstruction()">📋 一键复制指令</button>
 <button onclick="openOutput()">打开成片文件夹</button></div>
-<div class="hint">把指令粘贴到 WorkBuddy 即可开跑。模型建议：验收期 DeepSeek-V4.1-flash 全程，日常跑量 Hy4.1-flash 全程，中途不要切换。</div></div></div>
+<div class="hint">把指令粘贴到 WorkBuddy 即可开跑。模型建议：验收期 DeepSeek-V4.1-flash 全程，日常跑量 Hy4.1-flash 全程，中途不要切换。</div></div>
+<div id="shotBox" style="display:none;margin-top:14px">
+<h2 style="font-size:15px;margin:0 0 8px">🎬 候选镜头确认（AI 已初筛）</h2>
+<div class="hint" id="shotSummary" style="margin-bottom:8px"></div>
+<div id="shotList" style="max-height:340px;overflow-y:auto;border:1px solid #f0e2cc;border-radius:8px;padding:8px;background:#fffdf8"></div>
+<div class="row" style="margin-top:10px">
+<button onclick="shotSave(false)">💾 保存选择</button>
+<button onclick="shotSave(true)" style="background:#2b8a3e;color:#fff">✅ 确认并锁定剪辑计划</button>
+<button onclick="shotReload()">🔄 刷新</button>
+<button onclick="shotUseRecommended(false)">♻ 恢复推荐默认</button>
+</div>
+<div class="hint" style="margin-top:6px">删除不喜欢的镜头、调整顺序和起止时间（每段 0.8-3.5 秒）；确认后生成剪辑计划，再让流水线跑 PLAN → SUBTITLES → RENDER → QC → DELIVER。</div>
+</div>
 </div></div>
 <script>
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
@@ -1973,6 +2218,7 @@ async function loadProject(folder) {
     $("newBtn").style.display = "inline-block";
     $("result").style.display = "none"; $("error").textContent = "";
     updatePreview(); renderMedia();
+    shotReload();
     window.scrollTo({top:0, behavior:"smooth"});
   } catch(e) { $("error").textContent = "⚠ " + e.message; }
 }
@@ -1991,6 +2237,7 @@ async function newProject() {
   onQuickMode();
   $("newBtn").style.display = "none";
   $("result").style.display = "none"; $("error").textContent = "";
+  shotData = null; if ($("shotBox")) $("shotBox").style.display = "none";
   updatePreview(); renderMedia();
 }
 function toggleDate(){ const w=$("dateWrap");
@@ -2220,6 +2467,7 @@ async function generate() {
     } else {
       $("quickBox").style.display = "none";
       $("instrBox").style.display = "block";
+      shotReload();
     }
     $("result").scrollIntoView({behavior:"smooth"});
   } catch(e) { $("error").textContent = "⚠ " + e.message; }
@@ -2279,6 +2527,188 @@ async function copyInstruction() {
 async function regen(folder) { loadProject(folder); }
 async function openProj(folder){ await api("open", {folder}); }
 function openOutput(){ if(lastFolder) openProj(lastFolder); }
+
+// ---- 候选镜头确认 ----
+let shotData = null;
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, m => (
+  {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
+async function shotReload() {
+  if (!lastFolder) { shotData = null; if ($("shotBox")) $("shotBox").style.display = "none"; return; }
+  try {
+    const r = await api("shot_candidates", {folder: lastFolder});
+    shotData = r;
+    if (!shotData.choices) shotData.choices = {kept:[], removed:[], order:[], time_overrides:{}, confirmed:false};
+    if (!shotData.has_saved_choices && shotData.recommended && (shotData.recommended.order || []).length) {
+      shotUseRecommended(true);  // 默认只选中满足护栏的推荐方案，其余在「已删除」里可恢复
+    }
+    renderShotBox();
+  } catch(e) {
+    shotData = null;
+    if ($("shotBox")) $("shotBox").style.display = "none";
+    if ($("shotSummary")) $("shotSummary").textContent = "❌ " + e.message;
+  }
+}
+function shotKey(c) { return c.id || (c.source + "@" + c.start_sec); }
+function shotSrcIndex(s) {
+  const so = (shotData && shotData.source_order) || [];
+  const i = so.indexOf(s);
+  return i < 0 ? 1e6 : i;
+}
+function shotOrderBySourceTime(list) {
+  return list.slice().sort((a, b) =>
+    (shotSrcIndex(a.source) - shotSrcIndex(b.source)) || ((a.start_sec || 0) - (b.start_sec || 0)));
+}
+function shotStableBySource(list) {  // 保留同素材内的手动顺序，跨素材强制按文件名顺序
+  return list.map((c, i) => [c, i])
+             .sort((a, b) => (shotSrcIndex(a[0].source) - shotSrcIndex(b[0].source)) || (a[1] - b[1]))
+             .map(x => x[0]);
+}
+function shotUseRecommended(silent) {
+  const rec = (shotData.recommended && shotData.recommended.order) || [];
+  if (!rec.length) {
+    if (!silent) alert("⚠ 无法生成默认方案：" + ((shotData.recommended && shotData.recommended.reason) || "候选不足"));
+    return;
+  }
+  const keep = new Set(rec);
+  shotData.choices.removed = (shotData.candidates.all_candidates || [])
+    .map(shotKey).filter(k => !keep.has(k));
+  shotData.choices.order = rec.slice();
+  shotData.choices.time_overrides = {};
+  if (!silent) renderShotBox();
+}
+function shotFrameUrl(rel) {
+  return "/frame?folder=" + encodeURIComponent(lastFolder) +
+         "&name=" + encodeURIComponent(rel) + "&token=" + encodeURIComponent(TOKEN);
+}
+function shotRemovedList() {
+  const cs = shotData.candidates, ch = shotData.choices || {};
+  const removed = new Set(ch.removed || []);
+  return cs.all_candidates.filter(c => removed.has(shotKey(c)));
+}
+function shotKeptList() {
+  const cs = shotData.candidates, ch = shotData.choices || {};
+  const removed = new Set(ch.removed || []);
+  let kept = cs.all_candidates.filter(c => !removed.has(shotKey(c)));
+  const order = ch.order || [];
+  const pos = {}; order.forEach((k, i) => pos[k] = i);
+  kept.sort((a, b) => {
+    const pa = pos[shotKey(a)], pb = pos[shotKey(b)];
+    if (pa !== undefined && pb !== undefined) return pa - pb;
+    if (pa !== undefined) return -1;
+    if (pb !== undefined) return 1;
+    return (shotSrcIndex(a.source) - shotSrcIndex(b.source)) || ((a.start_sec || 0) - (b.start_sec || 0));
+  });
+  return kept;
+}
+function renderShotBox() {
+  if (!shotData || !shotData.candidates || !shotData.candidates.all_candidates ||
+      shotData.candidates.all_candidates.length === 0) {
+    $("shotBox").style.display = "none"; return;
+  }
+  $("shotBox").style.display = "block";
+  const cs = shotData.candidates, ch = shotData.choices || {};
+  const kept = shotKeptList(), gone = shotRemovedList();
+  const total = kept.reduce((s, c) => {
+    const lv = ch.time_overrides && ch.time_overrides[shotKey(c)];
+    return s + ((lv ? lv.end : c.end_sec) - (lv ? lv.start : c.start_sec));
+  }, 0);
+  const rec = shotData.recommended || {};
+  const recNote = (rec.order && rec.order.length)
+    ? `推荐默认 ${rec.order.length} 段；`
+    : (rec.reason ? `无默认方案（${rec.reason}）；` : "");
+  $("shotSummary").textContent =
+    `共 ${cs.all_candidates.length} 个候选，保留 ${kept.length} 段约 ${total.toFixed(1)}s，已删除 ${gone.length} 个；` +
+    recNote +
+    `覆盖步骤：${(cs.coverage && cs.coverage.stages_covered || []).join(", ") || "无"}` +
+    (shotData.choices_stale ? "（⚠ 候选已更新，请刷新后重新确认）" : "") +
+    (ch.confirmed ? "（已确认锁定）" : "");
+  const row = (c, i) => {
+    const key = shotKey(c);
+    const lv = ch.time_overrides && ch.time_overrides[key];
+    const start = lv ? lv.start : c.start_sec;
+    const end = lv ? lv.end : c.end_sec;
+    const img = c.thumb_rel
+      ? `<img src="${shotFrameUrl(c.thumb_rel)}" style="width:80px;height:142px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-right:8px">`
+      : "";
+    return `<div style="display:flex;align-items:center;padding:6px;border-bottom:1px dashed #f0e2cc">
+      ${img}
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px"><b>${esc(c.source)}</b> · ${esc(c.narrative_stage || "other")} · 得分 <b style="color:#2b8a3e">${esc(c.final_score)}</b></div>
+        <div style="font-size:11px;color:#8a6a3a">${esc((c.reasons || []).slice(0, 3).join("；"))}</div>
+        <div style="font-size:12px;margin-top:2px">
+          起 <input type="number" step="0.1" min="0" value="${start}" data-key="${esc(key)}" data-role="start" style="width:60px">
+          止 <input type="number" step="0.1" min="0" value="${end}" data-key="${esc(key)}" data-role="end" style="width:60px">
+          （时长 ${(end - start).toFixed(1)}s）
+        </div>
+      </div>
+      <button onclick="shotMoveAt(${i},-1)" title="上移">↑</button>
+      <button onclick="shotMoveAt(${i},1)" title="下移">↓</button>
+      <button onclick="shotRemoveAt(${i})" style="margin-left:4px" title="删除">🗑</button>
+    </div>`;
+  };
+  let html = kept.map(row).join("");
+  if (gone.length) {
+    html += `<div style="font-size:12px;color:#8a6a3a;margin:8px 0 4px">已删除（可恢复）：</div>` +
+      gone.map((c, i) => `<div style="display:flex;align-items:center;padding:4px;opacity:.7">
+        <div style="flex:1;font-size:12px">${esc(c.source)} · ${esc(c.narrative_stage || "other")} · ${c.start_sec}-${c.end_sec}s</div>
+        <button onclick="shotRestoreAt(${i})">↩ 恢复</button></div>`).join("");
+  }
+  $("shotList").innerHTML = html;
+}
+function shotRemoveAt(i) {
+  const list = shotKeptList(); const c = list[i]; if (!c) return;
+  const rem = new Set(shotData.choices.removed || []);
+  rem.add(shotKey(c));
+  shotData.choices.removed = [...rem];
+  shotData.choices.order = list.filter(x => shotKey(x) !== shotKey(c)).map(shotKey);
+  renderShotBox();
+}
+function shotRestoreAt(i) {
+  const c = shotRemovedList()[i]; if (!c) return;
+  const rem = new Set(shotData.choices.removed || []);
+  rem.delete(shotKey(c));
+  shotData.choices.removed = [...rem];
+  shotData.choices.order = shotOrderBySourceTime(shotKeptList()).map(shotKey);
+  renderShotBox();
+}
+function shotMoveAt(i, d) {
+  const list = shotKeptList(); const j = i + d;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  shotData.choices.order = list.map(shotKey);
+  renderShotBox();
+}
+async function shotSave(confirmed) {
+  if (!shotData || !lastFolder) return;
+  const time_overrides = {};
+  let bad = "";
+  document.querySelectorAll("#shotList input[data-key]").forEach(inp => {
+    const k = inp.dataset.key, role = inp.dataset.role;
+    const v = Number(inp.value);
+    if (inp.value === "" || !Number.isFinite(v)) { bad = bad || ("时间不是数字：" + inp.value); return; }
+    if (!time_overrides[k]) time_overrides[k] = {};
+    time_overrides[k][role] = v;
+  });
+  if (bad) { alert("⚠ " + bad); return; }
+  const kept = shotStableBySource(shotKeptList());
+  try {
+    const r = await api("save_shot_choices", {
+      folder: lastFolder,
+      removed: shotData.choices.removed || [],
+      kept: kept.map(shotKey),
+      order: kept.map(shotKey),
+      time_overrides,
+      confirmed,
+    });
+    shotData.choices = r.choices;
+    shotData.choices_stale = false;
+    renderShotBox();
+    if (!confirmed) { alert("💾 已保存选择"); return; }
+    const a = await api("apply_shot_choices", {folder: lastFolder});
+    alert("✅ 已锁定并生成剪辑计划：\n" + a.plan_path +
+          "\n\n下一步在 WorkBuddy 让流水线跑 PLAN → SUBTITLES → RENDER → QC → DELIVER");
+  } catch(e) { alert("❌ " + e.message); }
+}
 init(); renderMedia();
 api("hardware").then(h => {
   const parts = [h.cpu, ...(h.gpus || []), "渲染编码器 " + h.encoder_label];
@@ -2286,6 +2716,24 @@ api("hardware").then(h => {
 }).catch(() => {});
 </script></body></html>
 """
+
+
+def _frame_bytes(root: str | Path, folder: str, rel_name: str) -> tuple[bytes, str]:
+    """Read a candidate thumbnail for GET /frame. Only files inside the
+    project's work/frames directory are served (no traversal)."""
+    project = resolve_project_folder(root, folder)
+    frames_dir = (project / "work" / "frames").resolve()
+    name = str(rel_name or "").replace("\\", "/")
+    if not name or name.startswith("/") or ".." in name.split("/") or ":" in name:
+        raise ValueError("bad frame name")
+    target = (frames_dir / name).resolve()
+    if frames_dir not in target.parents or not target.is_file():
+        raise ValueError("frame not found")
+    suffix = target.suffix.lower()
+    ctype = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}.get(suffix)
+    if ctype is None:
+        raise ValueError("not an image")
+    return target.read_bytes(), ctype
 
 
 def make_server(root: str | Path = ROOT, port: int = 0,
@@ -2317,12 +2765,26 @@ def make_server(root: str | Path = ROOT, port: int = 0,
                     or secrets.compare_digest(query_tok, token))
 
         def do_GET(self) -> None:
-            if urlparse(self.path).path in ("/", "/index.html"):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
                 if not self._authorized():
                     self._send(403, "Forbidden".encode(), "text/plain")
                     return
                 self._send(200, PAGE_HTML.encode("utf-8"),
                            "text/html; charset=utf-8")
+            elif parsed.path == "/frame":
+                if not self._authorized():
+                    self._send(403, "Forbidden".encode(), "text/plain")
+                    return
+                query = parse_qs(parsed.query)
+                try:
+                    body, ctype = _frame_bytes(
+                        root, (query.get("folder") or [""])[0],
+                        (query.get("name") or [""])[0])
+                except (ValueError, OSError):
+                    self._send(404, b"Not Found", "text/plain")
+                    return
+                self._send(200, body, ctype)
             else:
                 self._send(404, b"Not Found", "text/plain")
 

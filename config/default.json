@@ -44,6 +44,28 @@
     "contact_sheet_cols": 4,
     "contact_sheet_max_tiles": 48
   },
+  "shot_screen": {
+    "enabled": true,
+    "black_min_duration": 0.2,
+    "black_pix_th": 0.10,
+    "freeze_min_duration": 2.0,
+    "freeze_noise_db": "-50",
+    "scdet_threshold": 10.0,
+    "scene_radius_sec": 0.6,
+    "static_sparsify_sec": 2.5,
+    "over_yavg": 235.0,
+    "under_yavg": 18.0,
+    "analysis_width": 320
+  },
+  "scoring": {
+    "action_completeness": 0.25,
+    "clarity": 0.20,
+    "appeal": 0.20,
+    "step_value": 0.15,
+    "stability": 0.10,
+    "diversity": 0.10,
+    "top_n_shots": 8
+  },
   "subtitle": {
     "max_lines": 1,
     "max_chars_per_line": 16,
