@@ -81,6 +81,23 @@ class TestFinalScore(unittest.TestCase):
         self.assertAlmostEqual(score, 1.0)
         self.assertFalse(any("top_n_shots" in r for r in reasons))
 
+    def test_ai_scores_out_of_range_are_ignored(self):
+        # a 0-100 scale or negative value must not dominate the ranking
+        score, reasons = compute_final_score({"clarity": 1.0}, {"clarity": 80.0}, DEFAULT_WEIGHTS)
+        self.assertAlmostEqual(score, 1.0)
+        self.assertTrue(any("clarity=local" in r for r in reasons), reasons)
+        score, _ = compute_final_score({"clarity": 1.0}, {"clarity": -1.0}, DEFAULT_WEIGHTS)
+        self.assertAlmostEqual(score, 1.0)
+
+    def test_ai_score_strings(self):
+        score, reasons = compute_final_score({"clarity": 1.0}, {"clarity": "0.8"}, DEFAULT_WEIGHTS)
+        self.assertAlmostEqual(score, 0.8)
+        self.assertTrue(any("clarity=AI:0.80" in r for r in reasons), reasons)
+        # garbage text is ignored, not an exception
+        score, reasons = compute_final_score({"clarity": 1.0}, {"clarity": "high"}, DEFAULT_WEIGHTS)
+        self.assertAlmostEqual(score, 1.0)
+        self.assertTrue(any("clarity=local" in r for r in reasons), reasons)
+
 
 class TestCandidateWindow(unittest.TestCase):
     def test_min_duration_at_edges(self):
@@ -101,6 +118,36 @@ class TestCandidateWindow(unittest.TestCase):
     def test_short_source_uses_whole_clip(self):
         s, e = _candidate_window(0.2, 0.5, [])
         self.assertEqual((s, e), (0.0, 0.5))
+
+    def test_growth_never_crosses_second_cut(self):
+        # shot [0.5, 1.6] is 1.1s: a frame near its end must grow left, not cross 0.5
+        w = _candidate_window(1.4, 10.0, [0.5, 1.6])
+        self.assertIsNotNone(w)
+        s, e = w
+        self.assertGreaterEqual(s, 0.5 - 1e-9)
+        self.assertLessEqual(e, 1.6 + 1e-9)
+        self.assertGreaterEqual(e - s, 0.8 - 1e-9)
+
+    def test_dense_cuts_no_window_between_them(self):
+        # shot [0.8, 1.5] is only 0.7s -> cannot reach 0.8s without crossing a cut
+        self.assertIsNone(_candidate_window(1.4, 10.0, [0.8, 1.5]))
+
+    def test_window_inside_shot_bounded_by_two_cuts(self):
+        w = _candidate_window(1.0, 10.0, [0.5, 1.5])
+        self.assertIsNotNone(w)
+        s, e = w
+        self.assertGreaterEqual(s, 0.5 - 1e-9)
+        self.assertLessEqual(e, 1.5 + 1e-9)
+        self.assertGreaterEqual(e - s, 0.8 - 1e-9)
+
+    def test_frame_after_cut_does_not_reach_back(self):
+        w = _candidate_window(3.0, 6.0, [3.0])
+        self.assertIsNotNone(w)
+        self.assertGreaterEqual(w[0], 3.0 - 1e-9)
+
+    def test_shot_shorter_than_floor_returns_none(self):
+        self.assertIsNone(_candidate_window(0.1, 10.0, [0.3]))
+        self.assertIsNone(_candidate_window(1.2, 10.0, [1.0, 1.5]))
 
 
 class TestBuildCandidates(unittest.TestCase):
@@ -150,6 +197,27 @@ class TestBuildCandidates(unittest.TestCase):
         cands = build_candidates(m, None, DEFAULT_WEIGHTS)
         ids = [c.id for c in cands]
         self.assertEqual(len(ids), len(set(ids)))
+
+    def test_frames_without_cut_free_window_are_skipped(self):
+        m = self._manifest()
+        # shot [0, 0.2] is shorter than the 0.8s floor -> no candidate at 0.0
+        m["shot_screen"][0]["scene_changes"] = [0.2]
+        m["clips"][0]["frames"] = [{"time_sec": 0.0, "path": "a"},
+                                   {"time_sec": 5.0, "path": "b"}]
+        cands = build_candidates(m, None, DEFAULT_WEIGHTS)
+        self.assertEqual([c.id for c in cands], ["a.mp4@5.00"])
+        self.assertGreaterEqual(cands[0].start_sec, 0.2 - 1e-9)
+
+    def test_ai_observations_with_bad_values_fall_back_to_local(self):
+        va = {"clips": [{"source": "a.mp4", "description": "x", "observations": [
+            {"time_sec": 5.0, "clarity": 80.0, "appeal": "bad", "step_value": 0.7}]}]}
+        cands = build_candidates(self._manifest(), va, DEFAULT_WEIGHTS)
+        c5 = next(c for c in cands if c.id == "a.mp4@5.00")
+        self.assertNotIn("clarity", c5.ai_scores)
+        self.assertNotIn("appeal", c5.ai_scores)
+        self.assertEqual(c5.ai_scores["step_value"], 0.7)
+        self.assertLess(c5.local_scores["clarity"], 0.5)
+        self.assertTrue(any(r.startswith("clarity=local") for r in c5.reasons), c5.reasons)
 
 
 class TestNarrativeCoverage(unittest.TestCase):

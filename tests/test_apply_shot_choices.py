@@ -237,6 +237,40 @@ class TestApplyShotChoices(unittest.TestCase):
             (proj / "work" / "shot_plan.locked.json").unlink()
             self.assertEqual(pipeline.run_stage(proj, "PLAN"), 0)
 
+    def test_lock_rejects_stale_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = _make_project(Path(td))
+            _save_choices(proj, ["01_open.mp4@1.00", "02_mid.mp4@4.00", "03_close.mp4@7.00"])
+            apply_shot_choices.apply_shot_choices(proj)
+            # ANALYSIS re-run after the human lock: candidates change, plan file does not
+            cand_path = proj / "work" / "shot_candidates.json"
+            data = json.loads(cand_path.read_text(encoding="utf-8"))
+            data["total_candidates"] = int(data["total_candidates"]) + 1
+            cand_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            common.update_state(proj, "ANALYSIS", "PASSED", "test")
+            self.assertEqual(pipeline.run_stage(proj, "PLAN"), 1)
+            state = json.loads((proj / "work" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["stages"]["PLAN"]["status"], "BLOCKED")
+            self.assertIn("候选镜头已更新", state["stages"]["PLAN"]["note"])
+
+    def test_desktop_unlock_clears_lock(self):
+        import importlib
+        desktop = importlib.import_module("桌面端")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = _make_project(tmp)
+            _save_choices(proj, ["01_open.mp4@1.00", "02_mid.mp4@4.00", "03_close.mp4@7.00"])
+            desktop.shot_choices_apply(tmp, proj.name)
+            got = desktop.shot_candidates_get(tmp, proj.name)
+            self.assertTrue(got["has_lock"])
+            self.assertFalse(got["lock_stale"])
+            r = desktop.shot_plan_unlock(tmp, proj.name)
+            self.assertTrue(r["unlocked"])
+            got2 = desktop.shot_candidates_get(tmp, proj.name)
+            self.assertFalse(got2["has_lock"])
+            # unlocking is idempotent
+            self.assertFalse(desktop.shot_plan_unlock(tmp, proj.name)["unlocked"])
+
 
 if __name__ == "__main__":
     unittest.main()

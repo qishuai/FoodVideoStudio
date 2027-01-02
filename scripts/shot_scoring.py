@@ -78,6 +78,23 @@ MIN_CLIP_SEC = 0.8
 MAX_CLIP_SEC = 3.5
 # Same-source clips overlapping more than this share the same footage.
 OVERLAP_TOL_SEC = 0.3
+# Dimensions an AI observation may score (0..1).
+SCORE_KEYS = ("clarity", "appeal", "stability", "action_completeness",
+              "step_value", "diversity")
+
+
+def _valid_score(raw: Any) -> float | None:
+    """AI scores must be finite numbers in [0, 1]; anything else is ignored
+    (a 0-100 scale or garbage text would otherwise dominate the ranking)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value != value or not 0.0 <= value <= 1.0:
+        return None
+    return value
 
 
 def find_overlapping_pairs(
@@ -336,7 +353,7 @@ def compute_final_score(
     for key, w in weights.items():
         if key not in DEFAULT_WEIGHTS:
             continue  # ignore non-score keys such as top_n_shots
-        ai_v = ai.get(key)
+        ai_v = _valid_score(ai.get(key))
         local_v = local.get(key)
         if ai_v is not None:
             v = float(ai_v)
@@ -359,43 +376,36 @@ def _candidate_window(
     scene_changes: list[float],
     min_dur: float = MIN_CLIP_SEC,
     half: float = 0.5,
-) -> tuple[float, float]:
+) -> tuple[float, float] | None:
     """A usable clip window around frame time t.
 
     - at least `min_dur` long (guardrail 0.8s) unless the source is shorter;
-    - never spans a hard cut: the window is snapped to the cut boundary, and
-      only grown on the side away from the cut when it needs more length.
+    - never spans a hard cut: the window stays inside the shot that contains
+      t (bounded by the nearest scene changes on both sides), grows inside
+      that shot when it needs more length, and returns None when the shot
+      itself is shorter than min_dur (no cut-free window exists).
     """
     if duration <= 0:
         return 0.0, max(min_dur, 0.0)
     if duration <= min_dur:
         return 0.0, round(duration, 3)
-    start = max(0.0, t - half)
-    end = min(duration, t + half)
-    snapped = 0  # +1: end snapped to a cut (grow left), -1: start snapped (grow right)
-    for cut in sorted(scene_changes or []):
-        if start + 0.05 < cut < end - 0.05:
-            if t <= cut:
-                end = cut
-                snapped = 1
-            else:
-                start = cut
-                snapped = -1
-            break
-    if end - start < min_dur:
+    t = min(max(t, 0.0), duration)
+    cuts = sorted(float(c) for c in (scene_changes or [])
+                  if 0.0 < float(c) < duration)
+    shot_start = max([c for c in cuts if c <= t + 1e-9], default=0.0)
+    shot_end = min([c for c in cuts if c > t + 1e-9], default=duration)
+    if shot_end - shot_start < min_dur - 1e-9:
+        return None
+    start = max(shot_start, t - half)
+    end = min(shot_end, t + half)
+    if end - start < min_dur - 1e-9:
         need = min_dur - (end - start)
-        if snapped >= 0:
-            grow_left = min(need, start)
-            start -= grow_left
-            need -= grow_left
-            end += min(need, duration - end)
-        else:
-            grow_right = min(need, duration - end)
-            end += grow_right
-            need -= grow_right
-            start -= min(need, start)
-    start = max(0.0, min(start, duration - min_dur))
-    end = max(min_dur, min(end, duration))
+        right = min(need, shot_end - end)
+        end += right
+        need -= right
+        start -= min(need, start - shot_start)
+        if end - start < min_dur - 1e-9:
+            return None
     if end - start > MAX_CLIP_SEC:
         end = start + MAX_CLIP_SEC
     return round(start, 3), round(end, 3)
@@ -435,7 +445,12 @@ def build_candidates(
         # each frame in this clip becomes a candidate shot (window around frame time)
         for frame in clip.get("frames") or []:
             t = float(frame.get("time_sec") or 0.0)
-            start, end = _candidate_window(t, dur, scene_changes)
+            window = _candidate_window(t, dur, scene_changes)
+            if window is None:
+                # the shot around this frame is shorter than MIN_CLIP_SEC:
+                # there is no cut-free window, so it cannot become a candidate
+                continue
+            start, end = window
             local = _local_scores_from_screen(profile, start, end)
             ai = _extract_ai_scores(ai_clip, t)
             score, reasons = compute_final_score(local, ai, weights)
@@ -464,26 +479,39 @@ def build_candidates(
 
 
 def _extract_ai_scores(ai_clip: dict[str, Any], t: float) -> dict[str, float]:
-    """Pull per-dimension scores from AI analysis if it mentions this timestamp."""
-    if not ai_clip:
+    """Pull per-dimension scores from AI analysis if it mentions this timestamp.
+
+    Robust against malformed AI output: observations must be a list of dicts
+    with a parseable time_sec; out-of-range or non-numeric scores are dropped
+    (the local heuristic fills that dimension instead of corrupting ranking).
+    """
+    if not isinstance(ai_clip, dict) or not ai_clip:
         return {}
-    out: dict[str, float] = {}
-    # AI clips may expose per-frame observations or overall scores.
-    for obs in ai_clip.get("observations") or []:
-        obs_t = float(obs.get("time_sec") or 0.0)
-        if abs(obs_t - t) < 0.5:
-            for k in ("clarity", "appeal", "stability", "action_completeness",
-                      "step_value", "diversity"):
-                if k in obs:
-                    out[k] = float(obs[k])
-            if "narrative_stage" in obs:
-                out["narrative_stage"] = obs["narrative_stage"]
-            break
+    out: dict[str, Any] = {}
+    observations = ai_clip.get("observations")
+    if isinstance(observations, list):
+        for obs in observations:
+            if not isinstance(obs, dict):
+                continue
+            try:
+                obs_t = float(obs.get("time_sec"))
+            except (TypeError, ValueError):
+                continue
+            if abs(obs_t - t) < 0.5:
+                for k in SCORE_KEYS:
+                    v = _valid_score(obs.get(k))
+                    if v is not None:
+                        out[k] = v
+                stage = obs.get("narrative_stage")
+                if isinstance(stage, str) and stage.strip():
+                    out["narrative_stage"] = stage.strip()
+                break
     # also copy overall clip-level scores
-    for k in ("clarity", "appeal", "stability", "action_completeness",
-              "step_value", "diversity"):
-        if k in ai_clip and k not in out:
-            out[k] = float(ai_clip[k])
+    for k in SCORE_KEYS:
+        if k not in out:
+            v = _valid_score(ai_clip.get(k))
+            if v is not None:
+                out[k] = v
     return out
 
 

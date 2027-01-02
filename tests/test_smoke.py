@@ -122,6 +122,50 @@ class TestSmoke(unittest.TestCase):
             audio4k = [s for s in probe4k["streams"] if s["codec_type"] == "audio"]
             self.assertEqual(len(audio4k), 0, "muted master must have no audio stream")
 
+    def test_no_copy_project_delivers(self):
+        """字幕可空：copy.txt 没有文案行时 SUBTITLES 写 0 字节空 SRT，
+        DELIVER 仍应交付成片（不能把空 SRT 当成缺失产物）。"""
+        ffmpeg = shutil.which("ffmpeg")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            project = tmp / "2026-01-01_nocopy_dish"
+            (project / "input" / "original").mkdir(parents=True)
+            for i in range(1, 4):
+                run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                     "-f", "lavfi", "-i", "testsrc2=size=540x960:rate=30:duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                     str(project / "input" / "original" / f"0{i}_clip.mp4")])
+            cfg = json.loads((ROOT / "config" / "default.json").read_text(encoding="utf-8"))
+            cfg["video"].update({"width": 540, "height": 960, "encoder_priority": ["libx264"]})
+            cfg["export"] = {
+                "master": {"width": 540, "height": 960, "maxrate_mbps": 6, "minrate_mbps": 2},
+                "platform": {"width": 270, "height": 480, "maxrate_mbps": 3, "minrate_mbps": 1},
+            }
+            cfg["quality"].update({"duration_min_sec": 5, "duration_max_sec": 15,
+                                   "min_bitrate_mbps": 0.1})
+            cfg_path = tmp / "config.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            (project / "project.json").write_text(json.dumps({
+                "dish": "nocopy", "audio_mode": "muted", "target_duration_sec": 8.0,
+                "plan_mode": "rule", "export_mode": "1080"}), encoding="utf-8")
+            (project / "copy.txt").write_text("# 无文案\n", encoding="utf-8")
+            (project / "TASK.md").write_text("# nocopy\n", encoding="utf-8")
+            (project / "output").mkdir(); (project / "work").mkdir()
+            for stage in ["ENV", "MEDIA", "FRAMES", "ANALYSIS", "PLAN",
+                          "SUBTITLES", "RENDER"]:
+                self.assertEqual(pipeline.run_stage(project, stage, config_path=cfg_path), 0, stage)
+            candidate = project / "work" / "rendered_candidate.mp4"
+            (project / "work" / "visual_qc_review.json").write_text(json.dumps({
+                "status": "PASSED", "candidate_sha256": common.sha256_file(candidate),
+                "reviewer": "smoke-test", "checked_at": common.utc_now_iso()}), encoding="utf-8")
+            self.assertEqual(pipeline.run_stage(project, "QC", config_path=cfg_path), 0)
+            self.assertEqual(pipeline.run_stage(project, "DELIVER", config_path=cfg_path), 0)
+            final = project / "output" / "final.mp4"
+            self.assertTrue(final.is_file() and final.stat().st_size > 0)
+            srt = project / "output" / "subtitles.srt"
+            self.assertTrue(srt.is_file(), "empty SRT is still a deliverable")
+            self.assertEqual(srt.stat().st_size, 0)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
 class TestHdrColor(unittest.TestCase):

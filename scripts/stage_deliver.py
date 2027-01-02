@@ -67,6 +67,22 @@ REQUIRED_OUTPUTS = [
 ]
 
 
+def _plan_has_subtitles(plan: Any) -> bool:
+    """True when the plan actually carries subtitles.
+
+    Mirrors stage_subtitles: subtitles.enabled=false writes an empty SRT, and
+    no bound subtitle_text also yields an empty SRT (字幕可空). An empty SRT is
+    then a legitimate deliverable, so only its existence is required.
+    """
+    if not isinstance(plan, dict):
+        return True
+    sub = plan.get("subtitles") or {}
+    if isinstance(sub, dict) and sub.get("enabled") is False:
+        return False
+    return any(isinstance(c, dict) and str(c.get("subtitle_text") or "").strip()
+               for c in (plan.get("clips") or []))
+
+
 def _required_outputs(produce_final: bool, produce_4k: bool) -> list[str]:
     """Deliverables for the exports actually being published: 1080 mode has
     no final_4k.mp4, 4k mode has no final.mp4, dual has both (legacy small
@@ -321,11 +337,20 @@ def run_deliver(project: Path, config_path: Path | None = None) -> int:
         produced.add("final.mp4")
     if produce_4k:
         produced.add("final_4k.mp4")
-    missing = [
-        name for name in required_outputs
-        if name not in produced
-        and not ((output_dir / name).exists() and (output_dir / name).stat().st_size > 0)
-    ]
+    # 字幕可空：无字幕项目 SUBTITLES 写 0 字节空 SRT（合法交付物），只要求存在；
+    # 有字幕时仍要求非空。
+    subtitles_active = _plan_has_subtitles(plan)
+    missing: list[str] = []
+    for name in required_outputs:
+        if name in produced:
+            continue
+        path = output_dir / name
+        if not path.exists():
+            missing.append(name)
+        elif name == "subtitles.srt" and not subtitles_active:
+            continue
+        elif path.stat().st_size <= 0:
+            missing.append(name)
     if missing:
         preview_tmp.unlink(missing_ok=True)
         return fail("FAILED", f"missing required outputs: {missing}")

@@ -1024,8 +1024,11 @@ def validate_model_plan(plan: Any, project: Path, copy_texts: list[str] | None =
         missing_middle = [name for name in sources[1:-1] if name not in used]
         if missing_middle:
             errors.append(
-                "plan skips middle source(s), every process source must appear "
-                f"at least once: {', '.join(missing_middle)}")
+                "每条中间素材至少出现一次，缺少以下中间素材的镜头："
+                f"{', '.join(missing_middle)}")
+            errors.append(
+                "确实要整条跳过某条素材：在桌面端项目设置勾选「允许整条丢弃不用的素材」，"
+                "或把 project.json 的 allow_skip_sources 设为 true")
 
     # Total duration vs target (same criterion as QC: target ± tolerance).
     target_dur = safe_float(settings.get("target_duration_sec"))

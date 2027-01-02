@@ -47,7 +47,10 @@ jobs:
                       names.append(t.id())
           walk(suite)
           required = ("test_units", "test_desktop", "test_smoke",
-                      "test_v2_safety", "test_bootstrap")
+                      "test_bootstrap", "test_v2_safety",
+                      "test_shot_screen", "test_shot_scoring",
+                      "test_apply_shot_choices", "test_shot_confirm_api",
+                      "test_frame_labels")
           def module_of(test_id):
               head = test_id.split(".", 1)[0]
               return head[6:] if head.startswith("tests.") else head
@@ -66,3 +69,9 @@ jobs:
         run: python -m unittest discover -s tests -p "test_bootstrap.py" -v
       - name: V2 data safety tests
         run: python -m unittest discover -s tests -p "test_v2_safety.py" -v
+      - name: Shot screening, scoring & confirm tests
+        run: python -m unittest discover -s tests -p "test_shot_*.py" -v
+      - name: Human-confirm plan tests
+        run: python -m unittest discover -s tests -p "test_apply_shot_choices.py" -v
+      - name: Frame label tests
+        run: python -m unittest discover -s tests -p "test_frame_labels.py" -v

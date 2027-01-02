@@ -362,7 +362,7 @@ class TestPlanModes(unittest.TestCase):
             (project / "input" / "original" / "02b_extra.mp4").write_bytes(b"fake")
             # sources: 01_open, 02_step, 02b_extra, 03_close; plan skips 02b.
             errors = common.validate_model_plan(self._model_plan(), project, ["第一步"])
-            self.assertTrue(any("02b_extra.mp4" in e and "skips middle" in e
+            self.assertTrue(any("02b_extra.mp4" in e and "至少出现一次" in e
                                 for e in errors), errors)
             # Total far from target (8s) is rejected even with all middles used.
             with tempfile.TemporaryDirectory() as td2:
@@ -474,7 +474,9 @@ class TestAuditRegressions(unittest.TestCase):
             plan = TestPlanModes()._model_plan()
             # 默认严格：多出来的中间素材没用上 → 报错
             errors = common.validate_model_plan(plan, project, ["第一步"])
-            self.assertTrue(any("skips middle source" in e for e in errors), errors)
+            self.assertTrue(any("缺少以下中间素材" in e and "02_extra.mp4" in e
+                                for e in errors), errors)
+            self.assertTrue(any("allow_skip_sources" in e for e in errors), errors)
             # 打开开关后同一份计划通过
             (project / "project.json").write_text(json.dumps(
                 {"audio_mode": "muted", "target_duration_sec": 8.0,

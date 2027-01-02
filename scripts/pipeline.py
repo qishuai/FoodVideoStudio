@@ -182,7 +182,18 @@ def _check_manual_stage(project: Path, stage: str, config_path: Path | None = No
                         "output/edit_plan.json 与人工确认时的锁定记录不一致"
                         "（work/shot_plan.locked.json）：人工确认的方案不允许被模型改写。"
                         "请恢复人工确认生成的 edit_plan（重新在桌面端点「确认并锁定」），"
-                        "或删除 work/shot_plan.locked.json 后改用模型选镜")
+                        "或在桌面端「解除人工锁定」后改用模型选镜")
+                lock_sig = str(lock.get("candidates_sig") or "") if isinstance(lock, dict) else ""
+                if lock_sig:
+                    cand_file = project / "work" / "shot_candidates.json"
+                    cur_sig = (_hashlib.sha256(cand_file.read_bytes()).hexdigest()
+                               if cand_file.is_file() else "")
+                    if cur_sig != lock_sig:
+                        return _blocked(
+                            project, stage,
+                            "人工锁定后候选镜头已更新（重新跑过 FRAMES/ANALYSIS），原确认"
+                            "对应的候选已过期：请在桌面端重新确认并锁定，或在桌面端"
+                            "「解除人工锁定」后改用模型选镜")
         errors = validate_edit_plan(plan_data, project)
         if not errors and not generated:
             # Guardrails apply in both modes: an existing/hand-written plan

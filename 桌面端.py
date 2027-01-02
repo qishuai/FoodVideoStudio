@@ -313,6 +313,10 @@ def build_instruction(
         f"无法验证的项目写 NOT_VERIFIED，不要伪报 PASS；失败最多自动修复 3 轮，"
         f"仍失败就停下说明原因。\n"
         f"\n"
+        f"人工确认：如果项目里已经存在 work/shot_plan.locked.json，说明用户已在桌面端"
+        f"人工确认并锁定了镜头——不要改写 output/edit_plan.json，直接跑 PLAN 冻结即可"
+        f"（PLAN 会校验锁定哈希和候选指纹）；要改回模型选镜必须由用户先在桌面端点「解除人工锁定」。\n"
+        f"\n"
         f"交付说明：{deliver_text}。只有 QC 通过才能发布成片，"
         f"不要把旧成片当新成片；完成后报告成片路径、QC 结果和未验证项。\n"
         f"平台上传提醒：优先用网页端上传（画质更稳）；抖音可用网页端定时发布；"
@@ -1670,10 +1674,22 @@ def shot_candidates_get(root: str | Path, folder: str) -> dict[str, Any]:
         all_cands.append(c)
     source_order = _source_order(project)
     recommended = _recommended_choices(project, all_cands, source_order)
+    lock_file = project / "work" / "shot_plan.locked.json"
+    has_lock = lock_file.is_file()
+    lock_stale = False
+    if has_lock:
+        try:
+            lock_data = json.loads(lock_file.read_text(encoding="utf-8-sig"))
+            lock_sig = str(lock_data.get("candidates_sig") or "") if isinstance(lock_data, dict) else ""
+            lock_stale = bool(lock_sig) and lock_sig != sig
+        except (OSError, json.JSONDecodeError):
+            pass
     return {"candidates": candidates, "choices": choices,
             "candidates_sig": sig,
             "choices_stale": bool(choices.get("candidates_sig")) and choices.get("candidates_sig") != sig,
             "has_saved_choices": choices_path.is_file(),
+            "has_lock": has_lock,
+            "lock_stale": lock_stale,
             "source_order": source_order,
             "recommended": recommended,
             "durations": _source_durations(project),
@@ -1774,6 +1790,19 @@ def shot_candidates_save(root: str | Path, folder: str,
     choices_path.write_text(json.dumps(choices, ensure_ascii=False, indent=2),
                             encoding="utf-8")
     return {"ok": True, "choices": choices, "folder": project.name}
+
+
+def shot_plan_unlock(root: str | Path, folder: str) -> dict[str, Any]:
+    """解除人工确认锁定（work/shot_plan.locked.json），之后模型可重新选镜。
+
+    只删除锁定文件，不删除已生成的 output/edit_plan.json（模型重新选镜时
+    按指令覆盖它；直接跑 PLAN 仍会冻结现有计划）。"""
+    project = resolve_project_folder(root, folder)
+    lock_file = project / "work" / "shot_plan.locked.json"
+    existed = lock_file.is_file()
+    if existed:
+        lock_file.unlink()
+    return {"ok": True, "unlocked": existed, "folder": project.name}
 
 
 def shot_choices_apply(root: str | Path, folder: str) -> dict[str, Any]:
@@ -1966,6 +1995,8 @@ def handle_api(root: Path, action: str, payload: dict[str, Any]) -> dict[str, An
         return shot_candidates_save(root, str(payload.get("folder") or ""), payload)
     if action == "apply_shot_choices":
         return shot_choices_apply(root, str(payload.get("folder") or ""))
+    if action == "unlock_shot_plan":
+        return shot_plan_unlock(root, str(payload.get("folder") or ""))
     if action in ("instruction", "open"):
         folder = resolve_project_folder(root, str(payload.get("folder") or ""))
         if action == "instruction":
@@ -2066,8 +2097,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <div><label class="chk"><input type="checkbox" id="subtitle_enabled"> 烧录字幕</label>
 <select id="subtitle_size" style="width:90px;display:inline-block"></select></div>
 <div><label>开头标题字（可空）</label><input type="text" id="title_text" placeholder="如：红烧肉"></div></div>
-<div style="margin-top:12px"><label class="chk"><input type="checkbox" id="allow_skip_sources"> <b>允许 AI 整条丢弃不用的素材</b></label>
-<div class="hint" style="margin-top:4px">默认每条中间素材都必须至少出现一次。勾上后 AI 可以把拍得不好的整条扔掉——想「只挑需要的」就勾上。</div></div>
+<div style="margin-top:12px"><label class="chk"><input type="checkbox" id="allow_skip_sources"> <b>允许整条丢弃不用的素材</b>（AI 选镜和人工确认都生效）</label>
+<div class="hint" style="margin-top:4px">默认每条中间素材都必须至少出现一次（AI 选镜和人工确认都一样）。勾上后可以把拍得不好的整条扔掉——想「只挑需要的」就勾上。</div></div>
 <div style="margin-top:12px"><label>发布平台</label><div id="platforms"></div></div></div>
 
 <button class="primary" id="generateBtn" onclick="generate()" disabled>生成项目 + WorkBuddy 指令</button>
@@ -2095,6 +2126,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <button onclick="shotSave(true)" style="background:#2b8a3e;color:#fff">✅ 确认并锁定剪辑计划</button>
 <button onclick="shotReload()">🔄 刷新</button>
 <button onclick="shotUseRecommended(false)">♻ 恢复推荐默认</button>
+<button onclick="shotUnlock()" id="shotUnlockBtn" style="display:none">🔓 解除人工锁定（改用模型选镜）</button>
 </div>
 <div class="hint" style="margin-top:6px">删除不喜欢的镜头、调整顺序和起止时间（每段 0.8-3.5 秒）；确认后生成剪辑计划，再让流水线跑 PLAN → SUBTITLES → RENDER → QC → DELIVER。</div>
 </div>
@@ -2621,7 +2653,10 @@ function renderShotBox() {
     recNote +
     `覆盖步骤：${(cs.coverage && cs.coverage.stages_covered || []).join(", ") || "无"}` +
     (shotData.choices_stale ? "（⚠ 候选已更新，请刷新后重新确认）" : "") +
-    (ch.confirmed ? "（已确认锁定）" : "");
+    (shotData.lock_stale ? "（⚠ 人工锁定已过期：候选已更新，请重新确认或解除锁定）"
+                         : (shotData.has_lock ? "（剪辑计划已人工锁定）" : "")) +
+    (ch.confirmed ? "（已确认）" : "");
+  if ($("shotUnlockBtn")) $("shotUnlockBtn").style.display = shotData.has_lock ? "inline-block" : "none";
   const row = (c, i) => {
     const key = shotKey(c);
     const lv = ch.time_overrides && ch.time_overrides[key];
@@ -2705,8 +2740,20 @@ async function shotSave(confirmed) {
     renderShotBox();
     if (!confirmed) { alert("💾 已保存选择"); return; }
     const a = await api("apply_shot_choices", {folder: lastFolder});
+    shotData.has_lock = true;
+    shotData.lock_stale = false;
+    renderShotBox();
     alert("✅ 已锁定并生成剪辑计划：\n" + a.plan_path +
           "\n\n下一步在 WorkBuddy 让流水线跑 PLAN → SUBTITLES → RENDER → QC → DELIVER");
+  } catch(e) { alert("❌ " + e.message); }
+}
+async function shotUnlock() {
+  if (!shotData || !lastFolder) return;
+  if (!confirm("解除人工锁定？\\n解除后模型可以重新选镜并改写 output/edit_plan.json（已生成的计划文件不会删除）。")) return;
+  try {
+    const r = await api("unlock_shot_plan", {folder: lastFolder});
+    alert(r.unlocked ? "🔓 已解除人工锁定，可让 WorkBuddy 重新按模型选镜" : "当前没有人工锁定");
+    shotReload();
   } catch(e) { alert("❌ " + e.message); }
 }
 init(); renderMedia();
@@ -2747,11 +2794,16 @@ def make_server(root: str | Path = ROOT, port: int = 0,
             pass
 
         def _send(self, code: int, body: bytes, content_type: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                # 浏览器在回包前断开（刷新/关页/取消请求，WinError 10053）：
+                # 连接已经没了，静默收尾，不刷 traceback。
+                pass
 
         def _json(self, code: int, data: dict[str, Any]) -> None:
             self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
@@ -2817,8 +2869,14 @@ def make_server(root: str | Path = ROOT, port: int = 0,
                 if not isinstance(payload, dict):
                     raise ValueError("请求格式不对")
                 self._json(200, handle_api(root, action, payload))
+            except ConnectionError:
+                # 客户端已断开（读请求体时被掐断等）：连接没了，不再回 400
+                return
             except (ValueError, FileExistsError, OSError) as exc:
-                self._json(400, {"error": str(exc)})
+                try:
+                    self._json(400, {"error": str(exc)})
+                except ConnectionError:
+                    pass
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     return server, token
