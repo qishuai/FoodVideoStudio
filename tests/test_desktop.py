@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -442,6 +443,74 @@ class TestWebUI(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("project_detail", {"folder": "../etc"})
         self.assertEqual(ctx.exception.code, 400)
+
+
+class TestClientDisconnect(unittest.TestCase):
+    """浏览器在回包前断开（WinError 10053 / ConnectionAbortedError）不能冒成 traceback。"""
+
+    def _stub_handler(self):
+        with tempfile.TemporaryDirectory() as td:
+            server, _ = desktop.make_server(Path(td), 0, token="tok")
+            handler_cls = server.RequestHandlerClass
+            server.server_close()
+        handler = object.__new__(handler_cls)
+        handler.send_response = lambda code: None
+        handler.send_header = lambda key, value: None
+        handler.end_headers = lambda: None
+        return handler
+
+    def test_send_swallows_connection_aborted(self):
+        class DeadWriter:
+            def write(self, data):
+                raise ConnectionAbortedError(
+                    "[WinError 10053] 你的主机中的软件中止了一个已建立的连接")
+
+        handler = self._stub_handler()
+        handler.wfile = DeadWriter()
+        handler._send(200, b"{}", "application/json")  # 不得抛异常
+        handler._json(200, {"ok": True})
+
+    def test_post_returns_quietly_when_client_drops_mid_body(self):
+        class DeadReader:
+            def read(self, n=-1):
+                raise ConnectionAbortedError("[WinError 10053]")
+
+        handler = self._stub_handler()
+        handler._authorized = lambda: True
+        handler.path = "/api/hardware"
+        handler.headers = {"Content-Length": "10"}
+        handler.rfile = DeadReader()
+        answered = []
+        handler._json = lambda code, data: answered.append(code)
+        handler.do_POST()  # 不得抛异常
+        self.assertEqual(answered, [], "断开的连接不应再收到 400 回包")
+
+    def test_post_returns_quietly_when_response_write_fails(self):
+        handler = self._stub_handler()
+        handler._authorized = lambda: True
+        handler.path = "/api/hardware"
+        handler.headers = {"Content-Length": "2"}
+        handler.rfile = io.BytesIO(b"{}")
+
+        def dead_json(code, data):
+            raise ConnectionAbortedError("[WinError 10053]")
+
+        handler._json = dead_json
+        with mock.patch.object(desktop, "handle_api", return_value={"ok": True}):
+            handler.do_POST()  # 不得抛异常
+
+    def test_post_still_reports_real_errors(self):
+        handler = self._stub_handler()
+        handler._authorized = lambda: True
+        handler.path = "/api/hardware"
+        handler.headers = {"Content-Length": "2"}
+        handler.rfile = io.BytesIO(b"{}")
+        answered = []
+        handler._json = lambda code, data: answered.append((code, data))
+        with mock.patch.object(desktop, "handle_api", side_effect=ValueError("坏参数")):
+            handler.do_POST()
+        self.assertEqual(answered[0][0], 400)
+        self.assertIn("坏参数", answered[0][1]["error"])
 
 
 class TestEditProject(unittest.TestCase):

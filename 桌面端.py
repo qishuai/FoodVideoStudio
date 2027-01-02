@@ -1879,11 +1879,16 @@ def make_server(root: str | Path = ROOT, port: int = 0,
             pass
 
         def _send(self, code: int, body: bytes, content_type: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                # 浏览器在回包前断开（刷新/关页/取消请求，WinError 10053）：
+                # 连接已经没了，静默收尾，不刷 traceback。
+                pass
 
         def _json(self, code: int, data: dict[str, Any]) -> None:
             self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
@@ -1935,8 +1940,14 @@ def make_server(root: str | Path = ROOT, port: int = 0,
                 if not isinstance(payload, dict):
                     raise ValueError("请求格式不对")
                 self._json(200, handle_api(root, action, payload))
+            except ConnectionError:
+                # 客户端已断开（读请求体时被掐断等）：连接没了，不再回 400
+                return
             except (ValueError, FileExistsError, OSError) as exc:
-                self._json(400, {"error": str(exc)})
+                try:
+                    self._json(400, {"error": str(exc)})
+                except ConnectionError:
+                    pass
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     return server, token
